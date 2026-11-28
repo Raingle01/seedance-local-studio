@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, ClipboardPaste, Clock3, Film, Image as ImageIcon, ImagePlus, Link2, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Video, Volume2, X } from 'lucide-react';
+import { ArrowUpRight, Clock3, Film, Image as ImageIcon, ImagePlus, Link2, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Video, Volume2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -11,8 +11,8 @@ import { Separator } from '@/components/ui/separator';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { StudioSelect } from '@/components/studio-select';
-import { extractClipboardImages, readImagesFromNavigatorClipboard, shouldIgnoreGlobalPaste } from '@/lib/clipboard';
-import { assetLimit, errorMessage, formatVideoDuration, isVideoAsset, normalizeDraft, videoAssetLimit } from '@/lib/studio';
+import { extractClipboardImages, shouldIgnoreGlobalPaste } from '@/lib/clipboard';
+import { assetLimit, formatVideoDuration, isVideoAsset, normalizeDraft, videoAssetLimit } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
 import type { ImageParameters, OmniTaskType, Parameters } from '@/types';
@@ -89,19 +89,6 @@ export function Composer({ studio }: { studio: Studio }) {
     window.addEventListener('paste', handleWindowPaste);
     return () => window.removeEventListener('paste', handleWindowPaste);
   }, []);
-  async function pasteFromClipboard() {
-    try {
-      const files = await readImagesFromNavigatorClipboard();
-      if (!files.length) {
-        toast.info(`剪贴板里没有图片，请先截图后再粘贴，或直接按 ${pasteShortcut}。`);
-        return;
-      }
-      studio.uploadFiles(files, { source: 'paste' });
-      textarea.current?.focus();
-    } catch (error) {
-      toast.error(errorMessage(error));
-    }
-  }
   async function copyTosUrl(url?: string) {
     if (!url) return;
     try {
@@ -142,8 +129,6 @@ export function Composer({ studio }: { studio: Studio }) {
           <StudioSelect id="model-select" label="选择生成模型" groupLabel={imageMode ? '图片模型' : '视频模型'} value={draft.model} onChange={studio.changeModel} options={studio.snapshot.config.models.filter(m => m.kind === model.kind).map(m => ({ value: m.id, label: m.name + (m.tag === 'LEGACY' ? ' · 即将下线' : '') }))} icon={Sparkles} className="h-8 w-auto min-w-0 max-w-[min(280px,54vw)] gap-2 border-border/70 bg-secondary/60 px-2.5 text-[11px] shadow-none" />
           <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-1 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
             <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
-          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="paste-screenshot" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => void pasteFromClipboard()}><ClipboardPaste />粘贴截图</Button></TooltipTrigger>
-            <TooltipContent className="max-w-64 text-xs">读取剪贴板中的截图添加到输入框，也可直接在页面或输入框中按 {pasteShortcut}。</TooltipContent></Tooltip>
           {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />添加参考视频{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || model.maxVideoReferences}</span> : null}{!tosConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
             <TooltipContent className="max-w-72 text-xs">{tosConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${model.maxVideoReferences} 段（总时长 ≤ ${model.maxTotalVideoDuration} 秒）。上传后会先推送至火山引擎 TOS 并返回访问链接。` : '需要先在工作台设置中配置火山引擎 TOS 对象存储，点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
