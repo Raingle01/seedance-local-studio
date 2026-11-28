@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, ALL_MODELS, MODELS } from '../../public/models.js';
 import { api, assetFitsModel, assetLimit, draftKey, errorMessage, imageDefaults, isVideoAsset, normalizeDraft, readDraft, storage, validateImage, validateVideo, videoAssetLimit } from '@/lib/studio';
-import type { Asset, Config, Draft, ImageRun, Model, Run, Snapshot } from '@/types';
+import type { Asset, Config, Draft, ImageRun, Model, Run, Snapshot, VideoModel, VideoRun } from '@/types';
 
 const initialSnapshot: Snapshot = { conversations: [], folders: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
 
@@ -271,6 +271,63 @@ export function useStudio() {
       requestAnimationFrame(() => document.getElementById('prompt')?.focus());
     } catch (error) { toast.error(errorMessage(error)); }
   }
+  async function referenceVideo(run: VideoRun) {
+    if (!snapshotRef.current.config.tos?.configured) {
+      setSettingsOpen(true);
+      toast.info('请先在工作台设置中配置火山引擎 TOS 对象存储，才能把历史视频作为参考视频引用。');
+      return;
+    }
+    const destination = activeRef.current;
+    try {
+      const asset = await api<Asset>(`/api/tasks/${run.id}/reference`, { method: 'POST' });
+      if (activeRef.current !== destination) return;
+      const models = snapshotRef.current.config.models;
+      const current = draftRef.current;
+      const supportsVideo = (spec: Model | undefined): spec is VideoModel => Boolean(spec && spec.kind === 'video' && (spec.maxVideoReferences || 0) > 0 && assetFitsModel(asset, spec));
+      const currentSpec = models.find(m => m.id === current.model);
+      const runSpec = models.find(m => m.id === run.model);
+      const targetSpec = supportsVideo(currentSpec)
+        ? currentSpec
+        : supportsVideo(runSpec)
+          ? runSpec
+          : models.find(supportsVideo);
+      if (!targetSpec) {
+        toast.error('当前可用模型不支持引用这段视频（请检查时长或文件大小限制）。');
+        return;
+      }
+      if (current.assets.some(item => item.id === asset.id)) {
+        toast.info('这段视频已经在参考区中了。');
+        requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+        return;
+      }
+      // 保留当前草稿中与目标模型兼容的参考素材；若原处于首尾帧模式且已有首尾帧图，则切换为多模态参考模式继续保留。
+      const compatibleExisting = current.assets.filter(item => assetFitsModel(item, targetSpec));
+      const existingVideos = compatibleExisting.filter(isVideoAsset);
+      const maxVideos = videoAssetLimit(targetSpec, 'reference');
+      if (existingVideos.length >= maxVideos) {
+        toast.error(`${targetSpec.name} 最多支持 ${maxVideos} 个参考视频，请先移除已有视频后再引用。`);
+        return;
+      }
+      const existingDuration = existingVideos.reduce((sum, item) => sum + (item.duration || 0), 0);
+      const maxTotal = targetSpec.maxTotalVideoDuration || 30;
+      if (existingDuration + (asset.duration || 0) > maxTotal + 0.2) {
+        toast.error(`${targetSpec.name} 参考视频总时长不能超过 ${maxTotal} 秒，请先移除部分视频。`);
+        return;
+      }
+      const nextAssets = [...compatibleExisting, asset];
+      const videoIndex = nextAssets.filter(isVideoAsset).length;
+      updateDraft(normalizeDraft({
+        ...current,
+        model: targetSpec.id,
+        assets: nextAssets,
+        parameters: { ...current.parameters, mode: 'reference' },
+      }, models));
+      storage.set('selected-model', targetSpec.id);
+      storage.set('selected-video-model', targetSpec.id);
+      toast.success(`视频已加入参考区，可在提示词中用“视频${videoIndex}”引用。`);
+      requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    } catch (error) { toast.error(errorMessage(error)); }
+  }
   function applyConfig(config: Config) {
     const next = { ...snapshotRef.current, config };
     snapshotRef.current = next;
@@ -345,7 +402,7 @@ export function useStudio() {
   }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, uploadVideos, generate, reuse, editImage, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, uploadVideos, generate, reuse, editImage, referenceVideo, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

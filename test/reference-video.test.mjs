@@ -351,3 +351,67 @@ if (sub === 'stat') {
   const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(calls.map(c => c[1]), ['stat', 'cp', 'presign', 'presign']);
 });
+
+test('历史生成视频可通过 /api/tasks/:id/reference 一键上传 TOS 并作为参考视频复用', async t => {
+  const tos = await mockTosServer(); t.after(() => tos.close());
+  const generatedVideoBytes = mp4(4096);
+  const f = await fixture({ video: generatedVideoBytes }); t.after(() => f.close());
+
+  // 先生成一段视频并等待自动保存到本机。
+  const first = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '日出时的山谷延时摄影',
+    parameters: { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 6, generate_audio: true, watermark: false },
+  });
+  assert.equal(first.status, 202);
+  const done = await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  const firstRun = done.conversations[0].runs[0];
+
+  // 未配置 TOS 时拒绝引用。
+  const withoutTos = await request(f.base, `/api/tasks/${firstRun.id}/reference`);
+  assert.equal(withoutTos.status, 400);
+
+  // 配置 TOS 后引用历史视频：自动上传本机视频至 TOS 并返回访问链接。
+  await request(f.base, '/api/settings', {
+    tos: {
+      accessKeyId: 'AKLT_REF_TEST',
+      secretAccessKey: 'SK_REF_TEST',
+      bucket: 'video-refs',
+      region: 'cn-beijing',
+      endpoint: tos.baseUrl,
+      prefix: 'from-history',
+    },
+  }, 'PUT');
+
+  const ref1 = await request(f.base, `/api/tasks/${firstRun.id}/reference`);
+  assert.equal(ref1.status, 200);
+  assert.equal(ref1.data.id, `generated-video-${firstRun.id}`);
+  assert.equal(ref1.data.kind, 'video');
+  assert.equal(ref1.data.duration, 6);
+  assert.match(ref1.data.remoteUrl, /X-Tos-Signature=/);
+  const putRequests1 = tos.requests.filter(r => r.method === 'PUT');
+  assert.equal(putRequests1.length, 1);
+  assert.equal(putRequests1[0].body.equals(generatedVideoBytes), true);
+
+  // 重复点击「作为参考视频」应幂等复用，不重复上传 TOS。
+  const ref2 = await request(f.base, `/api/tasks/${firstRun.id}/reference`);
+  assert.equal(ref2.status, 200);
+  assert.equal(ref2.data.id, ref1.data.id);
+  assert.equal(tos.requests.filter(r => r.method === 'PUT').length, 1);
+
+  // 使用引用得到的参考视频发起下一轮生成（视频延长模式）。
+  const followUp = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    conversationId: first.data.conversationId,
+    prompt: '向后延长视频1，镜头继续拉升露出雪山',
+    assetIds: [ref1.data.id],
+    parameters: { mode: 'reference', omniTaskType: 'extend', ratio: '16:9', resolution: '720p', duration: 8, generate_audio: true, watermark: false },
+  });
+  assert.equal(followUp.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[1]?.result?.localUrl);
+  assert.equal(f.calls[1].body.omni_reference_task_type, 'extend');
+  assert.equal(f.calls[1].body.ratio, 'adaptive');
+  assert.equal(f.calls[1].body.content[1].type, 'video_url');
+  assert.equal(f.calls[1].body.content[1].role, 'reference_video');
+  assert.match(f.calls[1].body.content[1].video_url.url, /from-history/);
+});

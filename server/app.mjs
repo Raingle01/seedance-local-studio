@@ -272,6 +272,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const operations = new Set();
   const polling = new Set();
   const downloading = new Set();
+  const referencingVideos = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
   const abort = new AbortController();
@@ -503,6 +504,97 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (!db.uploads.some(a => a.id === id)) db.uploads.push(asset);
     await save();
     return asset;
+  }
+  async function referenceFromVideo(run) {
+    assert(run.kind !== 'image' && run.status === 'succeeded' && run.result?.localUrl, '视频保存到本机后才能作为参考视频引用，请稍候或重新保存。', 409);
+    const id = `generated-video-${run.id}`;
+    const inflight = referencingVideos.get(id);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const currentTos = effectiveTos();
+      const existing = db.uploads.find(a => a.id === id);
+      if (existing) {
+        // 已上传过且目标桶未变：优先刷新预签名链接后直接复用，避免重复上传。
+        if (existing.tos?.key && isTosConfigured(currentTos) && currentTos.bucket === existing.tos.bucket) {
+          existing.remoteUrl = await resolveTosAccessUrlAsync({
+            ...currentTos,
+            region: existing.tos.region || currentTos.region,
+            endpoint: existing.tos.endpoint || currentTos.endpoint,
+            publicBaseUrl: existing.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
+          }, existing.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
+          await save();
+          return existing;
+        }
+        if (existing.remoteUrl && !isTosConfigured(currentTos)) return existing;
+      }
+      assert(isTosConfigured(currentTos), '请先在工作台设置中配置火山引擎 TOS 对象存储，才能把历史视频作为参考视频引用。');
+      const sourcePath = join(dataDir, 'videos', `${run.id}.mp4`);
+      let sourceStat;
+      try { sourceStat = await stat(sourcePath); }
+      catch { throw new AppError(409, '本机视频文件不存在，请先点击「重新保存」。'); }
+      assert(sourceStat.size > 0 && sourceStat.size <= 200 * MB, '该视频超过参考视频 200MB 上限，无法引用。');
+      const filename = `${id}.mp4`;
+      const targetPath = join(dataDir, 'uploads', filename);
+      const tempPath = `${targetPath}.part`;
+      const hash = createHash('sha256');
+      try {
+        const hasher = new Transform({
+          transform(chunk, _encoding, callback) {
+            hash.update(chunk);
+            callback(null, chunk);
+          },
+        });
+        await pipeline(createReadStream(sourcePath), hasher, createWriteStream(tempPath, { mode: 0o600 }));
+        await rename(tempPath, targetPath);
+        const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const tosKey = `${currentTos.prefix}/${dateFolder}/${filename}`;
+        const uploaded = await putFileToTos({
+          config: currentTos,
+          key: tosKey,
+          filePath: targetPath,
+          contentType: 'video/mp4',
+          contentLength: sourceStat.size,
+          sha256: hash.digest('hex'),
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
+          veBin,
+        });
+        const duration = typeof run.result.duration === 'number' && Number.isFinite(run.result.duration)
+          ? run.result.duration
+          : (typeof run.parameters?.duration === 'number' && run.parameters.duration > 0 ? run.parameters.duration : undefined);
+        const asset = {
+          id,
+          kind: 'video',
+          filename,
+          name: `生成视频-${run.id.slice(0, 8)}.mp4`,
+          mime: 'video/mp4',
+          size: sourceStat.size,
+          ...(duration !== undefined ? { duration: Math.round(duration * 100) / 100 } : {}),
+          url: `/media/uploads/${filename}`,
+          remoteUrl: uploaded.url,
+          tos: {
+            bucket: currentTos.bucket,
+            region: currentTos.region,
+            endpoint: currentTos.endpoint,
+            key: uploaded.key,
+            ...(currentTos.publicBaseUrl ? { publicBaseUrl: currentTos.publicBaseUrl } : {}),
+          },
+          uploadedAt: new Date().toISOString(),
+        };
+        const existingIndex = db.uploads.findIndex(a => a.id === id);
+        if (existingIndex >= 0) db.uploads[existingIndex] = asset;
+        else db.uploads.push(asset);
+        await save();
+        return asset;
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        if (!existing) await unlink(targetPath).catch(() => {});
+        if (error instanceof AppError) throw error;
+        throw new AppError(error.status || 502, clean(error.message || '上传历史视频到 TOS 失败。'), error.code || 'TosUploadFailed');
+      }
+    })();
+    referencingVideos.set(id, task);
+    try { return await task; }
+    finally { referencingVideos.delete(id); }
   }
   async function cacheVideo(run) {
     if (!run.result?.remoteUrl || run.result.localUrl || downloading.has(run.id)) return;
@@ -906,7 +998,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)\/(refresh|cache|recover|reference)$/);
       if (taskRoute && req.method === 'POST') {
         const run = runById(taskRoute[1]);
-        if (taskRoute[2] === 'reference') return json(res, 200, await referenceFromImage(run));
+        if (taskRoute[2] === 'reference') return json(res, 200, await (run.kind === 'image' ? referenceFromImage(run) : referenceFromVideo(run)));
         if (taskRoute[2] === 'refresh') { assert(run.kind !== 'image', '图片生成没有独立的状态查询接口。'); await poll(run); }
         if (taskRoute[2] === 'cache') {
           assert(run.result?.remoteUrl, '尚未生成可保存的结果。');
