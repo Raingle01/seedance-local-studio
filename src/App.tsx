@@ -18,7 +18,7 @@ import { SettingsDialog } from '@/components/settings-dialog';
 import { RunCard } from '@/components/run-card';
 import { ImageRunCard } from '@/components/image-run-card';
 import { useStudio } from '@/hooks/use-studio';
-import { api, defaults, errorMessage, normalizeDraft, presets, imagePresets } from '@/lib/studio';
+import { api, errorMessage } from '@/lib/studio';
 import type { Conversation, Folder, VideoRun } from '@/types';
 
 type Action = { type: 'rename'; conversation: Conversation } | { type: 'recover'; run: VideoRun } | { type: 'create-folder' } | { type: 'rename-folder'; folder: Folder };
@@ -33,7 +33,6 @@ const actionMeta = {
 function Workspace() {
   const studio = useStudio();
   const imageMode = studio.model.kind === 'image';
-  const inspiration = imageMode ? imagePresets : presets;
   const [search, setSearch] = useState('');
   const [action, setAction] = useState<Action | null>(null);
   const [actionValue, setActionValue] = useState('');
@@ -89,12 +88,11 @@ function Workspace() {
         </ScrollArea>
         <div className="shrink-0 px-3 pb-4 pt-2 sm:px-8 sm:pb-5"><Composer studio={studio} /></div>
       </> : <ScrollArea className="min-h-0 flex-1">
-        <main className="home-canvas mx-auto flex min-h-[calc(100svh-68px)] w-full max-w-[930px] flex-col px-4 pb-5 pt-11 sm:px-10 sm:pt-14 lg:pt-[8vh]">
-          <section className="mb-8 text-center sm:mb-10"><p className="mb-5 flex items-center justify-center gap-2.5 text-[9px] tracking-[.2em] text-muted-foreground"><Sparkles className="size-3.5 text-primary/80" />{imageMode ? 'YOUR IDEAS. IN FRAME.' : 'YOUR IDEAS. IN MOTION.'}</p><h1 className="text-[27px] font-medium tracking-tight sm:text-[36px]">今天，想创造点什么？</h1><p className="mt-4 text-xs tracking-wide text-muted-foreground">{imageMode ? '从一个想法开始，把想象变成看得见的画面。' : '从一个想法开始，让每一帧都属于你。'}</p></section>
-          <Composer studio={studio} />
-          <section className="mx-auto mt-9 w-full max-w-[850px]" aria-labelledby="inspiration-title"><div className="mb-4 flex items-center justify-between gap-3"><h2 id="inspiration-title" className="text-xs font-medium sm:text-[13px]">你的下一部作品，从这里开始</h2><span className="flex shrink-0 items-center gap-1 text-[9px] text-muted-foreground sm:text-[10px]">试试这些创意<ArrowUpRight className="size-3" /></span></div><div className="grid grid-cols-3 gap-2.5 sm:gap-4">{inspiration.map((preset, index) => <Button key={preset.id} variant="ghost" onClick={() => studio.updateDraft(previous => normalizeDraft({ ...previous, prompt: preset.prompt, assets: [], model: previous.model, parameters: { ...defaults, duration: preset.duration } }, studio.snapshot.config.models))} className="group block h-auto min-w-0 whitespace-normal rounded-lg p-0 text-left font-normal hover:bg-transparent" aria-label={`使用创意：${preset.title}`}>
-            <Card className="overflow-hidden rounded-lg border-border/70 shadow-none"><CardContent className="relative p-0"><img src={preset.image} alt={preset.title} className="aspect-[1.3] w-full object-cover saturate-[.65] transition-[filter,transform] duration-300 group-hover:scale-[1.03] group-hover:saturate-100 sm:aspect-[1.95]" /><span className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/35 to-transparent" /><span className="absolute bottom-2.5 left-2.5 text-[8px] font-normal text-white/80 sm:text-[10px]">{preset.category}</span></CardContent></Card><span className="mt-3 flex items-center justify-between gap-1 px-0.5 text-[10px] sm:text-xs">{preset.title}<span className="hidden text-[9px] text-muted-foreground/60 sm:inline">0{index + 1}</span></span><span className="mt-1.5 hidden px-0.5 text-[10px] text-muted-foreground sm:block">{preset.description}</span>
-          </Button>)}</div></section>
+        <main className="home-canvas mx-auto flex min-h-[calc(100svh-68px)] w-full max-w-[930px] flex-col px-4 pb-5 pt-11 sm:px-10 sm:pt-14">
+          <div className="my-auto w-full py-6">
+            <section className="mb-8 text-center sm:mb-10"><p className="mb-5 flex items-center justify-center gap-2.5 text-[9px] tracking-[.2em] text-muted-foreground"><Sparkles className="size-3.5 text-primary/80" />{imageMode ? 'YOUR IDEAS. IN FRAME.' : 'YOUR IDEAS. IN MOTION.'}</p><h1 className="text-[27px] font-medium tracking-tight sm:text-[36px]">今天，想创造点什么？</h1><p className="mt-4 text-xs tracking-wide text-muted-foreground">{imageMode ? '从一个想法开始，把想象变成看得见的画面。' : '从一个想法开始，让每一帧都属于你。'}</p></section>
+            <Composer studio={studio} />
+          </div>
           <footer className="mt-auto flex justify-between gap-3 pt-10 text-[7px] tracking-[.16em] text-muted-foreground/50 sm:pt-12 sm:text-[8px]"><span>IMAGINE IT. MAKE IT MOVE.</span><span>SEEDANCE & SEEDREAM</span></footer>
         </main>
       </ScrollArea>}

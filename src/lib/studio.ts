@@ -159,14 +159,3 @@ export const omniTaskLabel = (type?: OmniTaskType) => ({ reference: '参考生�
 export const durationLabel = (value: number) => value === -1 ? '自动时长' : `${value} 秒`;
 export const ratioLabel = (value: string) => value === 'adaptive' ? '自动比例' : value;
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : '操作未完成，请重试。';
-export const presets = [
-  { id: 'landscape', title: '去有风的旷野', category: '自然 · 风光', description: '把山野的呼吸，装进镜头里', image: '/assets/mountains.svg', duration: 8, prompt: '清晨的山间旷野，薄雾缓缓流过层叠的绿色山谷。镜头贴着草尖向前滑行，露珠折射第一缕金色晨光，随后缓慢抬升，展现开阔群山。微风吹动草叶，远处传来鸟鸣。自然电影质感，柔和光线，一镜到底。' },
-  { id: 'product', title: '让好物自己说话', category: '产品 · 广告', description: '一束光，一个令人心动的细节', image: '/assets/bottle.svg', duration: 5, prompt: '一支琥珀色玻璃香水瓶置于暖灰色石台上。镜头从瓶身的玻璃纹理微距开始，缓慢环绕拉远，一束午后阳光穿过瓶身，在台面投下金色折射。背景的植物影子轻轻摇曳。高级香水广告，真实材质，极简构图，舒缓的钢琴背景音乐。' },
-  { id: 'fantasy', title: '做一场清醒的梦', category: '幻想 · 叙事', description: '让现实之外的世界，拥有形状', image: '/assets/moon.svg', duration: 10, prompt: '一个不属于现实的梦境：巨大的月亮悬在青蓝色的云海上，一艘小小的白色帆船缓缓穿行。镜头从云层中向前推进，云雾在船边轻轻散开，月光照亮船帆。宁静而宏大的超现实画面，细腻的电影质感，空灵的环境音乐。' },
-];
-
-export const imagePresets = [
-  { ...presets[0], title: '把山野装进画面', description: '一张有呼吸感的自然风光', prompt: '清晨薄雾笼罩的绿色山谷，蜿蜒的小径延伸到远方。柔和晨光穿过山脊，画面通透，层次丰富，宁静的自然风光摄影，横向构图。' },
-  { ...presets[1], title: '让产品成为主角', description: '从质感到光线，都恰到好处', prompt: '一支琥珀色玻璃香水瓶，置于暖灰色石台上，背景是柔和的植物投影。阳光穿过瓶身形成金色折射，真实玻璃材质，精致高级的产品广告摄影，极简构图。' },
-  { ...presets[2], title: '画出你的梦境', description: '现实之外，还有另一种可能', prompt: '巨大的月亮悬在青蓝色云海之上，一艘白色帆船轻轻漂浮在云端。月光照亮船帆，空气中有细微星尘，宁静而宏大的超现实数字艺术，精细质感。' },
-];
