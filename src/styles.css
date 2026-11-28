@@ -89,3 +89,5 @@
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
 
 .checkerboard { background-color: #21272b; background-image: conic-gradient(#293137 25%, transparent 0 50%, #293137 0 75%, transparent 0); background-size: 20px 20px; }
+/* Collapsed prompt bubble: three lines of leading-7 (28px) text, last line fades out. */
+.prompt-collapsed { max-height: 84px; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent); }

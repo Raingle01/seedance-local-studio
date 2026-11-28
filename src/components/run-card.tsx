@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { activeStatuses, api, durationLabel, errorMessage, ratioLabel } from '@/lib/studio';
+import { PromptBubble } from '@/components/prompt-bubble';
 import { cn } from '@/lib/utils';
 import type { VideoRun as Run } from '@/types';
 import { getModel } from '../../public/models.js';
@@ -40,7 +41,7 @@ export function RunCard({ run, onReuse, onRecover }: { run: Run; onReuse: (run: 
       <div className="ml-auto flex max-w-[92%] flex-col items-end sm:max-w-[84%]">
         <p className="mb-2 text-[10px] text-muted-foreground">你 <span className="mx-1.5 opacity-50">·</span>{new Date(run.createdAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}</p>
         {run.assets.length ? <div className="mb-2 flex flex-wrap justify-end gap-2">{run.assets.map((asset, index) => <a key={`${asset.id}-${index}`} href={asset.url} target="_blank" rel="noreferrer" aria-label={`查看图片 ${index + 1}`}><img src={asset.url} alt={`图片 ${index + 1}：${asset.name}`} className="size-[72px] rounded-lg border border-border object-cover" loading="lazy" /></a>)}</div> : null}
-        <Card className="rounded-xl rounded-br-sm border-primary/15 bg-primary/7 shadow-none"><CardContent className="whitespace-pre-wrap break-words px-4 py-3 text-[13px] leading-7">{run.prompt || '让这幅画面动起来。'}</CardContent></Card>
+        <PromptBubble text={run.prompt} placeholder="让这幅画面动起来。" />
         <div className="mt-2 flex flex-wrap justify-end gap-1.5">{[p.mode === 'frames' ? '首尾帧' : run.assets.length ? '多图参考' : '文生视频', ratioLabel(p.ratio), p.resolution, durationLabel(p.duration), p.generate_audio ? '有声视频' : '无声视频'].map((label, i) => <Badge key={i} variant="secondary" className="rounded border border-border/50 px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">{label}</Badge>)}</div>
       </div>
       <div className="max-w-[670px]">

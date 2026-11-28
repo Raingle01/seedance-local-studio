@@ -126,7 +126,11 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
-  const db = await loadJSON(dbPath, { conversations: [], uploads: [] });
+  const db = await loadJSON(dbPath, { conversations: [], uploads: [], folders: [] });
+  db.folders ??= []; // 旧版 history.json 没有 folders 键
+  // 丢弃指向已不存在文件夹的引用（手工编辑或部分恢复的文件仍可加载）
+  for (const conversation of db.conversations)
+    if (conversation.folderId != null && !db.folders.some(f => f.id === conversation.folderId)) delete conversation.folderId;
   let settings = await loadJSON(settingsPath, {});
   const listeners = new Set();
   const operations = new Set();
@@ -152,7 +156,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     return configured.startsWith('ep-') ? [...ALL_MODELS, { ...profile, id: configured, profileId: profile.id, name: `自定义接入点 · ${profile.name}`, tag: 'CUSTOM' }] : ALL_MODELS;
   };
   const config = () => ({ hasApiKey: Boolean(key()), keySource: settings.apiKey ? 'settings' : apiKey ? 'environment' : null, model: modelId(), modelProfile: configuredProfile(), models: modelOptions(), apiBase: API_BASE });
-  const snapshot = () => ({ conversations: db.conversations, config: config() });
+  const snapshot = () => ({ conversations: db.conversations, folders: db.folders, config: config() });
   function save() {
     const serialized = JSON.stringify(db);
     const operation = saveQueue.catch(() => {}).then(() => atomicJSON(dbPath, JSON.parse(serialized)));
@@ -503,14 +507,107 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         background(() => run.kind === 'image' ? submitImage(run) : submit(run));
         return json(res, 202, { conversationId: conversation.id, run });
       }
+      if (path === '/api/conversations' && req.method === 'DELETE') {
+        const runs = allRuns();
+        assert(!runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id)), '仍有任务在生成或保存，请完成后再清空。', 409);
+        const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
+        const files = new Set();
+        const usedUploads = new Set();
+        for (const run of runs) {
+          for (const asset of run.assets) {
+            const name = safeName(asset?.filename);
+            if (name) { usedUploads.add(asset.id); files.add(join(dataDir, 'uploads', name)); }
+          }
+          if (run.kind === 'image') {
+            const name = safeName(run.result?.filename);
+            if (name) files.add(join(dataDir, 'images', name));
+          } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
+        }
+        const conversations = db.conversations.length;
+        db.conversations = [];
+        db.folders = [];
+        // Uploads referenced only by the cleared runs go with their files;
+        // untouched uploads stay usable in the composer draft.
+        db.uploads = db.uploads.filter(asset => !usedUploads.has(asset.id));
+        await changed();
+        // History is persisted before files are removed, so an interrupted
+        // cleanup leaves unreferenced files instead of records pointing at
+        // deleted media. ENOENT counts as removed; other failures are logged.
+        const results = await Promise.allSettled([...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })));
+        for (const result of results) if (result.status === 'rejected') console.error('清空记录时删除文件失败:', clean(result.reason?.message));
+        return json(res, 200, { ok: true, conversations, files: results.filter(r => r.status === 'fulfilled').length });
+      }
+      if (path === '/api/folders' && req.method === 'POST') {
+        const input = await jsonBody(req);
+        const name = typeof input.name === 'string' ? input.name.trim() : '';
+        assert(name.length > 0 && name.length <= 80, '文件夹名称需为 1–80 个字符。');
+        const now = new Date().toISOString();
+        const folder = { id: randomUUID(), name, createdAt: now, updatedAt: now };
+        db.folders.push(folder);
+        await changed();
+        return json(res, 201, folder);
+      }
+      const folderRoute = path.match(/^\/api\/folders\/([\w-]+)$/);
+      if (folderRoute) {
+        const folder = db.folders.find(f => f.id === folderRoute[1]);
+        assert(folder, '文件夹不存在。', 404);
+        if (req.method === 'PATCH') {
+          const input = await jsonBody(req);
+          assert(typeof input.name === 'string' && input.name.trim().length > 0 && input.name.trim().length <= 80, '文件夹名称需为 1–80 个字符。');
+          folder.name = input.name.trim();
+          folder.updatedAt = new Date().toISOString();
+          await changed();
+          return json(res, 200, folder);
+        }
+        if (req.method === 'DELETE') {
+          const members = db.conversations.filter(c => c.folderId === folder.id);
+          assert(!members.some(c => c.runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id))), '文件夹内仍有任务在生成或保存，请完成后再删除。', 409);
+          const survivors = db.conversations.filter(c => c.folderId !== folder.id);
+          const stillUsed = new Set(survivors.flatMap(c => c.runs).flatMap(r => r.assets).map(a => a?.id));
+          const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
+          const files = new Set();
+          const usedUploads = new Set();
+          for (const run of members.flatMap(c => c.runs)) {
+            for (const asset of run.assets) {
+              const name = safeName(asset?.filename);
+              if (name) { usedUploads.add(asset.id); if (!stillUsed.has(asset.id)) files.add(join(dataDir, 'uploads', name)); }
+            }
+            if (run.kind === 'image') {
+              const name = safeName(run.result?.filename);
+              if (name) files.add(join(dataDir, 'images', name));
+            } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
+          }
+          db.conversations = db.conversations.filter(c => c.folderId !== folder.id);
+          db.folders.splice(db.folders.indexOf(folder), 1);
+          // 与「清空全部」不同：上传素材可能被其他会话复用（再次创作会带回素材 ID），
+          // 只有幸存会话不再引用的上传才随文件一起删除。
+          db.uploads = db.uploads.filter(asset => !usedUploads.has(asset.id) || stillUsed.has(asset.id));
+          await changed();
+          // 先持久化再删除文件：中断的清理只留下无引用文件，不会留下指向已删除媒体的记录。
+          const results = await Promise.allSettled([...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })));
+          for (const result of results) if (result.status === 'rejected') console.error('删除文件夹时删除文件失败:', clean(result.reason?.message));
+          return json(res, 200, { ok: true, conversations: members.length, files: results.filter(r => r.status === 'fulfilled').length });
+        }
+      }
       const conversationRoute = path.match(/^\/api\/conversations\/([\w-]+)$/);
       if (conversationRoute) {
         const conversation = db.conversations.find(c => c.id === conversationRoute[1]);
         assert(conversation, '会话不存在。', 404);
         if (req.method === 'PATCH') {
           const input = await jsonBody(req);
-          assert(typeof input.title === 'string' && input.title.trim().length > 0 && input.title.trim().length <= 80, '会话名称需为 1–80 个字符。');
-          conversation.title = input.title.trim();
+          assert(input.title !== undefined || input.folderId !== undefined, '请提供要修改的会话名称或所属文件夹。');
+          if (input.title !== undefined) {
+            assert(typeof input.title === 'string' && input.title.trim().length > 0 && input.title.trim().length <= 80, '会话名称需为 1–80 个字符。');
+            conversation.title = input.title.trim();
+          }
+          if (input.folderId !== undefined) {
+            if (input.folderId === null) delete conversation.folderId;
+            else {
+              assert(typeof input.folderId === 'string' && db.folders.some(f => f.id === input.folderId), '文件夹不存在。', 404);
+              conversation.folderId = input.folderId;
+            }
+            // 移动是元数据，不更新 updatedAt，避免打乱日期分组与组内排序。
+          }
           await changed();
           return json(res, 200, conversation);
         }

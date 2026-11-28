@@ -4,7 +4,7 @@ import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, ALL_MODELS, MODELS } from '../../pu
 import { api, assetFitsModel, assetLimit, draftKey, errorMessage, imageDefaults, normalizeDraft, readDraft, storage, validateImage } from '@/lib/studio';
 import type { Asset, Config, Draft, ImageRun, Model, Run, Snapshot } from '@/types';
 
-const initialSnapshot: Snapshot = { conversations: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
+const initialSnapshot: Snapshot = { conversations: [], folders: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
 
 export function useStudio() {
   const [snapshot, setSnapshot] = useState<Snapshot>(initialSnapshot);
@@ -196,6 +196,37 @@ export function useStudio() {
     await api(`/api/conversations/${id}`, { method: 'PATCH', body: { title } });
     applySnapshot(await api<Snapshot>('/api/state'));
   }
+  async function createFolder(name: string) {
+    await api('/api/folders', { method: 'POST', body: { name } });
+    applySnapshot(await api<Snapshot>('/api/state'));
+    toast.success('文件夹已创建');
+  }
+  async function renameFolder(id: string, name: string) {
+    await api(`/api/folders/${id}`, { method: 'PATCH', body: { name } });
+    applySnapshot(await api<Snapshot>('/api/state'));
+  }
+  async function moveConversation(id: string, folderId: string | null) {
+    const current = snapshotRef.current.conversations.find(c => c.id === id)?.folderId ?? null;
+    if (current === folderId) return; // 拖回原处：无需重复操作
+    await api(`/api/conversations/${id}`, { method: 'PATCH', body: { folderId } });
+    applySnapshot(await api<Snapshot>('/api/state'));
+    const name = folderId ? snapshotRef.current.folders.find(f => f.id === folderId)?.name : null;
+    toast.success(name ? `已移动到「${name}」` : '已移出文件夹');
+  }
+  async function removeFolder(id: string) {
+    const folder = snapshotRef.current.folders.find(f => f.id === id);
+    const members = snapshotRef.current.conversations.filter(c => c.folderId === id);
+    const result = await api<{ ok: boolean; conversations: number; files: number }>(`/api/folders/${id}`, { method: 'DELETE' });
+    for (const conversation of members) storage.set(draftKey(conversation.id), {});
+    if (members.some(c => c.id === activeRef.current)) {
+      activeRef.current = null;
+      setActiveId(null);
+      storage.set('active', null);
+      updateDraft(normalizeDraft(readDraft(null), snapshotRef.current.config.models));
+    }
+    applySnapshot(await api<Snapshot>('/api/state'));
+    toast.success(result.files ? `已删除「${folder?.name ?? ''}」及 ${result.files} 个本机文件` : `已删除「${folder?.name ?? ''}」`);
+  }
   async function remove(id: string) {
     await api(`/api/conversations/${id}`, { method: 'DELETE' });
     storage.set(draftKey(id), {});
@@ -206,9 +237,20 @@ export function useStudio() {
     applySnapshot(await api<Snapshot>('/api/state'));
     toast.success('会话已删除');
   }
+  async function clearAll() {
+    const removed = snapshotRef.current.conversations;
+    const result = await api<{ ok: boolean; conversations: number; files: number }>('/api/conversations', { method: 'DELETE' });
+    for (const conversation of removed) storage.set(draftKey(conversation.id), {});
+    activeRef.current = null;
+    setActiveId(null);
+    storage.set('active', null);
+    updateDraft(normalizeDraft(readDraft(null), snapshotRef.current.config.models));
+    applySnapshot(await api<Snapshot>('/api/state'));
+    toast.success(result.files ? `已清空 ${result.conversations} 个会话和全部文件夹，删除 ${result.files} 个本机文件` : `已清空 ${result.conversations} 个会话和全部文件夹`);
+  }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, generate, reuse, editImage, applyConfig, rename, remove };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, generate, reuse, editImage, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

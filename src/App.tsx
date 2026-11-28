@@ -19,9 +19,16 @@ import { RunCard } from '@/components/run-card';
 import { ImageRunCard } from '@/components/image-run-card';
 import { useStudio } from '@/hooks/use-studio';
 import { api, defaults, errorMessage, normalizeDraft, presets, imagePresets } from '@/lib/studio';
-import type { Conversation, VideoRun } from '@/types';
+import type { Conversation, Folder, VideoRun } from '@/types';
 
-type Action = { type: 'rename'; conversation: Conversation } | { type: 'recover'; run: VideoRun };
+type Action = { type: 'rename'; conversation: Conversation } | { type: 'recover'; run: VideoRun } | { type: 'create-folder' } | { type: 'rename-folder'; folder: Folder };
+
+const actionMeta = {
+  'rename': { title: '给灵感起个名字', description: '一个好名字，让下一次寻找更容易。', label: '会话名称', button: '保存名称', placeholder: '' },
+  'create-folder': { title: '新建文件夹', description: '把相关的创作放进同一个文件夹，整理你的灵感。', label: '文件夹名称', button: '创建文件夹', placeholder: '例如：商业提案' },
+  'rename-folder': { title: '重命名文件夹', description: '给文件夹换个更合适的名字。', label: '文件夹名称', button: '保存名称', placeholder: '' },
+  'recover': { title: '恢复已有任务', description: '从方舟控制台复制这次生成的任务 ID，恢复追踪不会重新提交生成。', label: '任务 ID', button: '恢复追踪', placeholder: 'cgt-…' },
+} as const;
 
 function Workspace() {
   const studio = useStudio();
@@ -35,10 +42,14 @@ function Workspace() {
   const [deleting, setDeleting] = useState<Conversation | null>(null);
   const [deleteError, setDeleteError] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deletingFolder, setDeletingFolder] = useState<Folder | null>(null);
+  const [deleteFolderError, setDeleteFolderError] = useState('');
+  const [deleteFolderBusy, setDeleteFolderBusy] = useState(false);
   const scrollRoot = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
   const previousConversation = useRef<string | null>(null);
   const lastRun = studio.conversation?.runs.at(-1);
+  const meta = action ? actionMeta[action.type] : null;
   useEffect(() => {
     const viewport = scrollRoot.current?.querySelector('[data-radix-scroll-area-viewport]');
     const switched = previousConversation.current !== studio.activeId;
@@ -52,19 +63,21 @@ function Workspace() {
     window.addEventListener('drop', preventFileNavigation);
     return () => { window.removeEventListener('dragover', preventFileNavigation); window.removeEventListener('drop', preventFileNavigation); };
   }, []);
-  function openAction(value: Action) { setAction(value); setActionValue(value.type === 'rename' ? value.conversation.title : ''); setActionError(''); }
+  function openAction(value: Action) { setAction(value); setActionValue(value.type === 'rename' ? value.conversation.title : value.type === 'rename-folder' ? value.folder.name : ''); setActionError(''); }
   async function submitAction() {
     if (!action) return;
     setActionBusy(true); setActionError('');
     try {
       if (action.type === 'rename') await studio.rename(action.conversation.id, actionValue.trim());
+      else if (action.type === 'create-folder') await studio.createFolder(actionValue.trim());
+      else if (action.type === 'rename-folder') await studio.renameFolder(action.folder.id, actionValue.trim());
       else { await api(`/api/tasks/${action.run.id}/recover`, { method: 'POST', body: { taskId: actionValue.trim() } }); toast.success('已恢复追踪，将自动获取结果。'); }
       setAction(null);
     } catch (error) { setActionError(errorMessage(error)); }
     finally { setActionBusy(false); }
   }
   return <SidebarProvider className="h-svh min-h-0 overflow-hidden">
-    <StudioSidebar studio={studio} search={search} onSearch={setSearch} onRename={conversation => openAction({ type: 'rename', conversation })} onDelete={conversation => { setDeleting(conversation); setDeleteError(''); }} />
+    <StudioSidebar studio={studio} search={search} onSearch={setSearch} onRename={conversation => openAction({ type: 'rename', conversation })} onDelete={conversation => { setDeleting(conversation); setDeleteError(''); }} onCreateFolder={() => openAction({ type: 'create-folder' })} onRenameFolder={folder => openAction({ type: 'rename-folder', folder })} onDeleteFolder={folder => { setDeletingFolder(folder); setDeleteFolderError(''); }} />
     <SidebarInset className="min-h-0 min-w-0 bg-background">
       <header className="flex h-[68px] shrink-0 items-center justify-between gap-4 border-b border-border/70 px-4 sm:px-7">
         <div className="flex min-w-0 items-center gap-3"><SidebarTrigger id="sidebar-trigger" aria-label="切换侧边栏" title="切换侧边栏" className="text-muted-foreground" /><Separator orientation="vertical" className="hidden h-4 sm:block" /><span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">创作空间</span><span className="hidden text-muted-foreground/40 sm:inline">/</span><span id="conversation-title" className="truncate text-xs">{studio.conversation?.title || '新创作'}</span></div>
@@ -87,8 +100,9 @@ function Workspace() {
       </ScrollArea>}
     </SidebarInset>
     <SettingsDialog open={studio.settingsOpen} onOpenChange={studio.setSettingsOpen} config={studio.snapshot.config} onSave={studio.applyConfig} />
-    <Dialog open={Boolean(action)} onOpenChange={open => { if (!open && !actionBusy) setAction(null); }}><DialogContent className="max-w-[430px] rounded-xl bg-card"><DialogHeader className="text-left"><DialogTitle className="text-lg font-medium">{action?.type === 'rename' ? '给灵感起个名字' : '恢复已有任务'}</DialogTitle><DialogDescription className="pt-1 text-xs leading-6">{action?.type === 'rename' ? '一个好名字，让下一次寻找更容易。' : '从方舟控制台复制这次生成的任务 ID，恢复追踪不会重新提交生成。'}</DialogDescription></DialogHeader><form onSubmit={e => { e.preventDefault(); void submitAction(); }} className="space-y-4"><Label htmlFor="action-input" className="sr-only">{action?.type === 'rename' ? '会话名称' : '任务 ID'}</Label><Input id="action-input" autoComplete="off" value={actionValue} onChange={e => setActionValue(e.target.value)} placeholder={action?.type === 'recover' ? 'cgt-…' : ''} className="bg-background/50 text-xs" autoFocus />{actionError ? <p role="alert" className="text-xs text-destructive">{actionError}</p> : null}<DialogFooter className="flex-row justify-end gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setAction(null)} disabled={actionBusy}>取消</Button><Button id="action-confirm" type="submit" size="sm" disabled={actionBusy}>{actionBusy ? <LoaderCircle className="animate-spin" /> : null}{action?.type === 'rename' ? '保存名称' : '恢复追踪'}</Button></DialogFooter></form></DialogContent></Dialog>
+    <Dialog open={Boolean(action)} onOpenChange={open => { if (!open && !actionBusy) setAction(null); }}><DialogContent className="max-w-[430px] rounded-xl bg-card"><DialogHeader className="text-left"><DialogTitle className="text-lg font-medium">{meta?.title ?? ''}</DialogTitle><DialogDescription className="pt-1 text-xs leading-6">{meta?.description ?? ''}</DialogDescription></DialogHeader><form onSubmit={e => { e.preventDefault(); void submitAction(); }} className="space-y-4"><Label htmlFor="action-input" className="sr-only">{meta?.label ?? ''}</Label><Input id="action-input" autoComplete="off" value={actionValue} onChange={e => setActionValue(e.target.value)} placeholder={meta?.placeholder ?? ''} className="bg-background/50 text-xs" autoFocus />{actionError ? <p role="alert" className="text-xs text-destructive">{actionError}</p> : null}<DialogFooter className="flex-row justify-end gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setAction(null)} disabled={actionBusy}>取消</Button><Button id="action-confirm" type="submit" size="sm" disabled={actionBusy}>{actionBusy ? <LoaderCircle className="animate-spin" /> : null}{meta?.button ?? ''}</Button></DialogFooter></form></DialogContent></Dialog>
     <AlertDialog open={Boolean(deleting)} onOpenChange={open => { if (!open && !deleteBusy) setDeleting(null); }}><AlertDialogContent className="max-w-[430px] rounded-xl bg-card"><AlertDialogHeader className="text-left"><AlertDialogTitle className="text-lg font-medium">删除这段创作记录？</AlertDialogTitle><AlertDialogDescription className="text-xs leading-6">会话将从侧边栏移除，已保存到本机的图片和视频文件会保留。</AlertDialogDescription></AlertDialogHeader>{deleteError ? <p role="alert" className="text-xs text-destructive">{deleteError}</p> : null}<AlertDialogFooter className="flex-row justify-end gap-2"><AlertDialogCancel disabled={deleteBusy} className="mt-0 h-8 text-xs">取消</AlertDialogCancel><AlertDialogAction id="delete-confirm" disabled={deleteBusy} className="h-8 bg-destructive/85 text-xs text-destructive-foreground hover:bg-destructive" onClick={async event => { event.preventDefault(); if (!deleting) return; setDeleteBusy(true); try { await studio.remove(deleting.id); setDeleting(null); } catch (error) { setDeleteError(errorMessage(error)); } finally { setDeleteBusy(false); } }}>删除会话</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={Boolean(deletingFolder)} onOpenChange={open => { if (!open && !deleteFolderBusy) setDeletingFolder(null); }}><AlertDialogContent className="max-w-[430px] rounded-xl bg-card"><AlertDialogHeader className="text-left"><AlertDialogTitle className="text-lg font-medium">删除文件夹？</AlertDialogTitle><AlertDialogDescription className="text-xs leading-6">将删除文件夹「{deletingFolder?.name}」和其中 {studio.snapshot.conversations.filter(c => c.folderId === deletingFolder?.id).length} 个会话，以及这些会话使用的参考图片、已保存到本机的图片和视频原文件。此操作无法恢复。</AlertDialogDescription></AlertDialogHeader>{deleteFolderError ? <p role="alert" className="text-xs text-destructive">{deleteFolderError}</p> : null}<AlertDialogFooter className="flex-row justify-end gap-2"><AlertDialogCancel disabled={deleteFolderBusy} className="mt-0 h-8 text-xs">取消</AlertDialogCancel><AlertDialogAction id="delete-folder-confirm" disabled={deleteFolderBusy} className="h-8 bg-destructive/85 text-xs text-destructive-foreground hover:bg-destructive" onClick={async event => { event.preventDefault(); if (!deletingFolder) return; setDeleteFolderBusy(true); try { await studio.removeFolder(deletingFolder.id); setDeletingFolder(null); } catch (error) { setDeleteFolderError(errorMessage(error)); } finally { setDeleteFolderBusy(false); } }}>删除文件夹</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
     <Toaster theme="dark" position="bottom-center" closeButton duration={4500} />
   </SidebarProvider>;
 }

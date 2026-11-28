@@ -145,6 +145,46 @@ test('running jobs resume across service restart; active history cannot be delet
   assert.equal(deleted.status, 200);
 });
 
+test('clearing all history removes conversations and deletes their local media files', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const upload = async () => (await fetch(`${f.base}/api/uploads`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: png() })).json();
+  const asset = await upload();
+  const spare = await upload();
+  const video = await request(f.base, '/api/generations', input('海浪拍打岩石', { assetIds: [asset.id] }));
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  await request(f.base, '/api/generations', input('安静的湖面', { conversationId: video.data.conversationId, model: 'doubao-seedream-5-5-261028' }));
+  const done = await waitForState(f, s => s.conversations[0]?.runs[1]?.result?.localUrl);
+  const [videoRun, imageRun] = done.conversations[0].runs;
+  await stat(join(f.dataDir, 'uploads', asset.filename));
+  await stat(join(f.dataDir, 'videos', `${videoRun.id}.mp4`));
+  await stat(join(f.dataDir, 'images', imageRun.result.filename));
+  const cleared = await request(f.base, '/api/conversations', undefined, 'DELETE');
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.data, { ok: true, conversations: 1, files: 3 });
+  assert.equal((await request(f.base, '/api/state', undefined, 'GET')).data.conversations.length, 0);
+  await assert.rejects(stat(join(f.dataDir, 'uploads', asset.filename)), { code: 'ENOENT' });
+  await assert.rejects(stat(join(f.dataDir, 'videos', `${videoRun.id}.mp4`)), { code: 'ENOENT' });
+  await assert.rejects(stat(join(f.dataDir, 'images', imageRun.result.filename)), { code: 'ENOENT' });
+  assert.equal((await fetch(`${f.base}${asset.url}`)).status, 404);
+  assert.equal((await fetch(`${f.base}${spare.url}`)).status, 200);
+  const history = JSON.parse(await readFile(join(f.dataDir, 'history.json'), 'utf8'));
+  assert.deepEqual(history.conversations, []);
+  assert.deepEqual(history.uploads.map(a => a.id), [spare.id]);
+  const again = await request(f.base, '/api/conversations', undefined, 'DELETE');
+  assert.deepEqual(again.data, { ok: true, conversations: 0, files: 0 });
+});
+
+test('clearing all history is blocked while tasks are still running', async t => {
+  const f = await fixture(); t.after(() => f.close()); f.hold(true);
+  await request(f.base, '/api/generations', input('向前推进'));
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.status === 'running');
+  assert.equal((await request(f.base, '/api/conversations', undefined, 'DELETE')).status, 409);
+  f.hold(false);
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  const cleared = await request(f.base, '/api/conversations', undefined, 'DELETE');
+  assert.deepEqual(cleared.data, { ok: true, conversations: 1, files: 1 });
+});
+
 test('uncertain submissions are never repeated and can recover an existing task ID', async t => {
   const f = await fixture(); t.after(() => f.close());
   const result = await request(f.base, '/api/generations', input('[uncertain] 夜晚'));
