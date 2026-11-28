@@ -35,9 +35,10 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
   const success = run.status === 'succeeded' && result;
   const source = result?.localUrl || result?.remoteUrl;
   useEffect(() => { setVideoError(false); }, [source]);
-  async function copyTosUrl(url?: string) {
+  async function copyVideoUrl(url?: string, source?: string) {
     if (!url) return;
-    try { await navigator.clipboard.writeText(url); toast.success('已复制参考视频的 TOS 访问链接'); }
+    const label = source === 'cos' ? 'COS' : source === 'ark' ? '方舟' : 'TOS';
+    try { await navigator.clipboard.writeText(url); toast.success(`已复制参考视频的 ${label} 访问链接`); }
     catch { toast.error('无法访问剪贴板，请手动复制。'); }
   }
   const hasVideos = run.assets.some(isVideoAsset);
@@ -62,7 +63,7 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
                 <video muted playsInline preload="metadata" src={asset.url} className="h-full w-full object-cover" />
               </a>
               <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[9px] text-white/90">{label}{asset.duration ? ` · ${formatVideoDuration(asset.duration)}` : ''}</span>
-              {asset.remoteUrl ? <button type="button" onClick={() => void copyTosUrl(asset.remoteUrl)} title={`复制 TOS 访问链接：${asset.remoteUrl}`} aria-label={`复制${label}的 TOS 访问链接`} className="absolute right-1 top-1 flex size-5 items-center justify-center rounded bg-black/75 text-white/90 transition-colors hover:bg-black"><Link2 className="size-3" /></button> : null}
+              {asset.remoteUrl ? <button type="button" onClick={() => void copyVideoUrl(asset.remoteUrl, asset.remoteSource)} title={`复制访问链接：${asset.remoteUrl}`} aria-label={`复制${label}的访问链接`} className="absolute right-1 top-1 flex size-5 items-center justify-center rounded bg-black/75 text-white/90 transition-colors hover:bg-black"><Link2 className="size-3" /></button> : null}
             </div>;
           }
           const label = `图片 ${++imageSeq}`;

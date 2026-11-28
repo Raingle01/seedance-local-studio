@@ -111,9 +111,12 @@ export function useStudio() {
       toast.error(`${currentSpec.name} 不支持参考视频，请切换到 Seedance 2.0 / 2.5 系列模型。`);
       return;
     }
-    if (!snapshotRef.current.config.tos?.configured) {
+    const objectStorage = snapshotRef.current.config.storage;
+    const storageConfigured = Boolean(objectStorage ? objectStorage.configured : snapshotRef.current.config.tos?.configured);
+    const storageLabel = objectStorage?.label || '火山引擎 TOS';
+    if (!storageConfigured) {
       setSettingsOpen(true);
-      toast.info('请先在工作台设置中配置火山引擎 TOS 对象存储，才能上传参考视频。');
+      toast.info('请先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS），才能上传参考视频。');
       return;
     }
     const destination = activeRef.current;
@@ -166,7 +169,7 @@ export function useStudio() {
           added++;
         } catch (error) { toast.error(errorMessage(error)); }
       }
-      if (added > 0) toast.success(added > 1 ? `已上传 ${added} 个参考视频至火山引擎 TOS` : '参考视频已上传至火山引擎 TOS，已获取访问链接');
+      if (added > 0) toast.success(added > 1 ? `已上传 ${added} 个参考视频至${storageLabel}` : `参考视频已上传至${storageLabel}，已获取访问链接`);
     }).catch(error => { toast.error(errorMessage(error)); }).finally(() => {
       setUploading(value => value - 1);
       setUploadingVideos(value => value - 1);
@@ -319,13 +322,14 @@ export function useStudio() {
       }, models));
       storage.set('selected-model', targetSpec.id);
       storage.set('selected-video-model', targetSpec.id);
+      const sourceLabel = asset.remoteSource === 'cos' ? '腾讯云 COS' : '火山引擎 TOS';
       toast.success(asset.remoteSource === 'ark'
-        ? `已直接引用历史视频（免上传 TOS），可在提示词中用“视频${videoIndex}”引用。`
-        : `原链接已过期，已自动上传至 TOS 并加入参考区，可在提示词中用“视频${videoIndex}”引用。`);
+        ? `已直接引用历史视频（免上传对象存储），可在提示词中用“视频${videoIndex}”引用。`
+        : `原链接已过期，已自动上传至${sourceLabel}并加入参考区，可在提示词中用“视频${videoIndex}”引用。`);
       requestAnimationFrame(() => document.getElementById('prompt')?.focus());
     } catch (error) {
       const msg = errorMessage(error);
-      if (msg.includes('配置火山引擎 TOS')) setSettingsOpen(true);
+      if (msg.includes('配置对象存储') || msg.includes('配置火山引擎 TOS')) setSettingsOpen(true);
       toast.error(msg);
     }
   }

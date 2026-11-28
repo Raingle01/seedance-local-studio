@@ -26,6 +26,7 @@ const app = await createApp({
   apiKey: process.env.ARK_API_KEY || '',
   model: process.env.ARK_MODEL,
   modelProfile: process.env.ARK_MODEL_PROFILE,
+  storageProvider: process.env.STORAGE_PROVIDER || '',
   tos: {
     authMode: process.env.TOS_AUTH_MODE || '',
     veProfile: process.env.TOS_VE_PROFILE || '',
@@ -38,6 +39,17 @@ const app = await createApp({
     prefix: process.env.TOS_PREFIX || '',
     publicBaseUrl: process.env.TOS_PUBLIC_BASE_URL || '',
     urlExpires: process.env.TOS_URL_EXPIRES,
+  },
+  cos: {
+    secretId: process.env.COS_SECRET_ID || '',
+    secretKey: process.env.COS_SECRET_KEY || '',
+    securityToken: process.env.COS_SECURITY_TOKEN || '',
+    bucket: process.env.COS_BUCKET || '',
+    region: process.env.COS_REGION || '',
+    endpoint: process.env.COS_ENDPOINT || '',
+    prefix: process.env.COS_PREFIX || '',
+    publicBaseUrl: process.env.COS_PUBLIC_BASE_URL || '',
+    urlExpires: process.env.COS_URL_EXPIRES,
   },
 });
 app.server.on('error', error => {

@@ -3,6 +3,7 @@ import { MODELS, IMAGE_MODELS } from '../public/models.js';
 export type VideoModel = (typeof MODELS)[number] & { profileId?: string };
 export type ImageModel = (typeof IMAGE_MODELS)[number] & { profileId?: string };
 export type Model = VideoModel | ImageModel;
+export type StorageProvider = 'tos' | 'cos';
 export type AssetTosMeta = { bucket: string; region: string; endpoint: string; key: string; publicBaseUrl?: string };
 export type Asset = {
   id: string;
@@ -16,8 +17,9 @@ export type Asset = {
   height?: number;
   duration?: number;
   remoteUrl?: string;
-  remoteSource?: 'ark' | 'tos';
+  remoteSource?: 'ark' | 'tos' | 'cos';
   tos?: AssetTosMeta;
+  cos?: AssetTosMeta;
   uploadedAt?: string;
 };
 export type OmniTaskType = 'reference' | 'edit' | 'extend' | 'auto';
@@ -49,5 +51,18 @@ export type TosConfig = {
   publicBaseUrl: string;
   urlExpires: number;
 };
-export type Config = { hasApiKey: boolean; keySource: string | null; model: string; modelProfile: string; models: Model[]; apiBase?: string; tos?: TosConfig };
+export type CosConfig = {
+  configured: boolean;
+  source: string | null;
+  hasSecretId: boolean;
+  hasSecretKey: boolean;
+  bucket: string;
+  region: string;
+  endpoint: string;
+  prefix: string;
+  publicBaseUrl: string;
+  urlExpires: number;
+};
+export type StorageSummary = { provider: StorageProvider; configured: boolean; label: string };
+export type Config = { hasApiKey: boolean; keySource: string | null; model: string; modelProfile: string; models: Model[]; apiBase?: string; storage?: StorageSummary; tos?: TosConfig; cos?: CosConfig };
 export type Snapshot = { conversations: Conversation[]; folders: Folder[]; config: Config };

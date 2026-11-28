@@ -16,7 +16,7 @@
     "predev": "npm run build",
     "dev": "node scripts/dev.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "npm run typecheck && node --check server/app.mjs && node --check server/index.mjs && node --check server/tos.mjs && node --check public/models.js && node --check scripts/build.mjs && node --check scripts/dev.mjs"
+    "check": "npm run typecheck && node --check server/app.mjs && node --check server/index.mjs && node --check server/tos.mjs && node --check server/cos.mjs && node --check public/models.js && node --check scripts/build.mjs && node --check scripts/dev.mjs"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "latest",

@@ -19,6 +19,18 @@ export const TOS_REGIONS = [
   { id: 'ap-southeast-1', label: '亚太东南（柔佛）· ap-southeast-1', endpoint: 'tos-ap-southeast-1.volces.com' },
   { id: 'ap-southeast-3', label: '亚太东南（雅加达）· ap-southeast-3', endpoint: 'tos-ap-southeast-3.volces.com' },
 ];
+
+// 腾讯云对象存储（COS）常用地域列表
+export const COS_REGIONS = [
+  { id: 'ap-beijing', label: '北京 · ap-beijing', endpoint: 'cos.ap-beijing.myqcloud.com' },
+  { id: 'ap-shanghai', label: '上海 · ap-shanghai', endpoint: 'cos.ap-shanghai.myqcloud.com' },
+  { id: 'ap-guangzhou', label: '广州 · ap-guangzhou', endpoint: 'cos.ap-guangzhou.myqcloud.com' },
+  { id: 'ap-nanjing', label: '南京 · ap-nanjing', endpoint: 'cos.ap-nanjing.myqcloud.com' },
+  { id: 'ap-chengdu', label: '成都 · ap-chengdu', endpoint: 'cos.ap-chengdu.myqcloud.com' },
+  { id: 'ap-chongqing', label: '重庆 · ap-chongqing', endpoint: 'cos.ap-chongqing.myqcloud.com' },
+  { id: 'ap-hongkong', label: '中国香港 · ap-hongkong', endpoint: 'cos.ap-hongkong.myqcloud.com' },
+  { id: 'ap-singapore', label: '新加坡 · ap-singapore', endpoint: 'cos.ap-singapore.myqcloud.com' },
+];
 export const IMAGE_MODELS = [
   { id: 'doubao-seedream-5-5-261028', name: 'Seedream 5.5', kind: /** @type {'image'} */ ('image'), tag: 'IMAGE', description: '细腻画面、多图融合与连续编辑，支持原生透明 PNG', resolutions: ['1K', '1.5K', '2K'], maxReferences: 10 },
 ];

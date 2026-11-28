@@ -9,6 +9,7 @@ import { fixture, listen, png, request, waitForState } from './helpers.mjs';
 import { MODELS, DEFAULT_IMAGE_MODEL } from '../public/models.js';
 import { validateGeneration } from '../server/app.mjs';
 import { resolveTosAccessUrl, signTosPresignedGetUrl, signTosRequestHeaders } from '../server/tos.mjs';
+import { resolveCosAccessUrl, signCosAuthorization, signCosPresignedGetUrl } from '../server/cos.mjs';
 
 // 构造合法的 MP4 (ISO BMFF ftyp box) 测试字节。
 function mp4(extraBytes = 1024) {
@@ -430,4 +431,125 @@ test('历史生成视频 24 小时内免上传 TOS 直接复用，链接过期�
   assert.equal(refAfterUpgrade.status, 200);
   assert.equal(refAfterUpgrade.data.remoteSource, 'tos');
   assert.equal(tos.requests.filter(r => r.method === 'PUT').length, 1);
+});
+
+test('腾讯云 COS V5 签名与预签名 GET 链接符合 q-sign-algorithm=sha1 规范', () => {
+  const nowSec = 1795868000;
+  const signed = signCosAuthorization({
+    method: 'PUT',
+    endpoint: 'cos.ap-beijing.myqcloud.com',
+    bucket: 'demo-1250000000',
+    key: 'seedance-refs/20261128/clip 1.mp4',
+    secretId: 'AKID_COS_TEST',
+    secretKey: 'SK_COS_TEST',
+    headers: { 'content-type': 'video/mp4' },
+    expires: 3600,
+    nowSec,
+  });
+  assert.equal(signed.url, 'https://demo-1250000000.cos.ap-beijing.myqcloud.com/seedance-refs/20261128/clip%201.mp4');
+  assert.equal(signed.keyTime, `${nowSec - 60};${nowSec + 3600}`);
+  assert.match(signed.authorization, /^q-sign-algorithm=sha1&q-ak=AKID_COS_TEST&q-sign-time=\d+;\d+&q-key-time=\d+;\d+&q-header-list=content-type;host&q-url-param-list=&q-signature=[0-9a-f]{40}$/);
+
+  // 独立重算 HMAC-SHA1，验证签名计算字节级一致。
+  const expectedSignKey = createHmac('sha1', 'SK_COS_TEST').update(signed.keyTime).digest('hex');
+  const expectedStringToSign = `sha1\n${signed.keyTime}\n${createHash('sha1').update(signed.httpString).digest('hex')}\n`;
+  const expectedSig = createHmac('sha1', expectedSignKey).update(expectedStringToSign).digest('hex');
+  assert.equal(signed.signature, expectedSig);
+
+  const presigned = signCosPresignedGetUrl({
+    endpoint: 'cos.ap-beijing.myqcloud.com',
+    bucket: 'demo-1250000000',
+    key: 'seedance-refs/test.mp4',
+    secretId: 'AKID_COS_TEST',
+    secretKey: 'SK_COS_TEST',
+    expires: 7200,
+    nowSec,
+  });
+  const parsed = new URL(presigned);
+  assert.equal(parsed.origin, 'https://demo-1250000000.cos.ap-beijing.myqcloud.com');
+  assert.equal(parsed.searchParams.get('q-sign-algorithm'), 'sha1');
+  assert.equal(parsed.searchParams.get('q-ak'), 'AKID_COS_TEST');
+  assert.equal(parsed.searchParams.get('q-header-list'), 'host');
+  assert.match(parsed.searchParams.get('q-signature'), /^[0-9a-f]{40}$/);
+
+  const custom = resolveCosAccessUrl({
+    endpoint: 'cos.ap-beijing.myqcloud.com',
+    bucket: 'demo-1250000000',
+    secretId: 'AKID_COS_TEST',
+    secretKey: 'SK_COS_TEST',
+    publicBaseUrl: 'https://cos-cdn.example.com/assets',
+  }, 'seedance-refs/test.mp4', nowSec);
+  assert.equal(custom, 'https://cos-cdn.example.com/assets/seedance-refs/test.mp4');
+});
+
+test('腾讯云 COS 端到端：保存配置、测试连接、上传参考视频、提交方舟与过期历史视频补传', async t => {
+  const cosServer = await mockTosServer(); t.after(() => cosServer.close());
+  const sampleVideo = mp4(3072);
+  const f = await fixture({ video: sampleVideo }); t.after(() => f.close());
+
+  // 配置腾讯云 COS（不配置 TOS 时自动选中 cos 作为当前对象存储）。
+  const saved = await request(f.base, '/api/settings', {
+    storageProvider: 'cos',
+    cos: {
+      secretId: 'AKID_PRIVATE_COS_ID',
+      secretKey: 'SK_PRIVATE_COS_SECRET',
+      bucket: 'studio-1250000000',
+      region: 'ap-beijing',
+      endpoint: cosServer.baseUrl,
+      prefix: 'cos-clips',
+    },
+  }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.storage.provider, 'cos');
+  assert.equal(saved.data.storage.configured, true);
+  assert.equal(saved.data.cos.configured, true);
+  assert.equal(saved.data.cos.bucket, 'studio-1250000000');
+  assert.equal(JSON.stringify(saved.data).includes('AKID_PRIVATE_COS_ID'), false);
+  assert.equal(JSON.stringify(saved.data).includes('SK_PRIVATE_COS_SECRET'), false);
+
+  // 测试 COS 连接（HeadBucket）。
+  const tested = await request(f.base, '/api/cos/test', {});
+  assert.equal(tested.status, 200);
+  assert.equal(tested.data.ok, true);
+  assert.equal(tested.data.provider, 'cos');
+  assert.match(cosServer.requests[0].headers.authorization, /^q-sign-algorithm=sha1&/);
+
+  // 上传本地视频到腾讯云 COS，返回可读取的预签名链接。
+  const uploadRes = await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('cos参考.mp4'), 'X-Video-Duration': '7' },
+    body: sampleVideo,
+  });
+  assert.equal(uploadRes.status, 201);
+  const videoAsset = await uploadRes.json();
+  assert.equal(videoAsset.remoteSource, 'cos');
+  assert.equal(videoAsset.cos.bucket, 'studio-1250000000');
+  assert.match(videoAsset.remoteUrl, /\/studio-1250000000\/cos-clips\/\d{8}\/.*\.mp4\?q-sign-algorithm=sha1&.*q-signature=/);
+  const downloaded = await fetch(videoAsset.remoteUrl);
+  assert.equal(downloaded.status, 200);
+  assert.equal(Buffer.from(await downloaded.arrayBuffer()).equals(sampleVideo), true);
+
+  // 提交视频生成任务，确认方舟收到 COS 预签名 video_url。
+  const gen = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '参考视频1的运镜风格',
+    assetIds: [videoAsset.id],
+  });
+  assert.equal(gen.status, 202);
+  const done = await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  assert.equal(f.calls[0].body.content[1].type, 'video_url');
+  assert.equal(f.calls[0].body.content[1].role, 'reference_video');
+  assert.match(f.calls[0].body.content[1].video_url.url, /q-sign-algorithm=sha1/);
+
+  // 历史生成视频原方舟链接过期后，自动回退上传到当前启用的腾讯云 COS。
+  f.expireVideoUrl(true);
+  const expiredRef = await request(f.base, `/api/tasks/${done.conversations[0].runs[0].id}/reference`);
+  assert.equal(expiredRef.status, 200);
+  assert.equal(expiredRef.data.remoteSource, 'cos');
+  assert.match(expiredRef.data.remoteUrl, /q-sign-algorithm=sha1/);
+
+  // 清除已保存 COS 配置。
+  const cleared = await request(f.base, '/api/settings', { clearCos: true }, 'PUT');
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.cos.configured, false);
 });
