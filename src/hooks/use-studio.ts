@@ -272,11 +272,6 @@ export function useStudio() {
     } catch (error) { toast.error(errorMessage(error)); }
   }
   async function referenceVideo(run: VideoRun) {
-    if (!snapshotRef.current.config.tos?.configured) {
-      setSettingsOpen(true);
-      toast.info('请先在工作台设置中配置火山引擎 TOS 对象存储，才能把历史视频作为参考视频引用。');
-      return;
-    }
     const destination = activeRef.current;
     try {
       const asset = await api<Asset>(`/api/tasks/${run.id}/reference`, { method: 'POST' });
@@ -324,9 +319,15 @@ export function useStudio() {
       }, models));
       storage.set('selected-model', targetSpec.id);
       storage.set('selected-video-model', targetSpec.id);
-      toast.success(`视频已加入参考区，可在提示词中用“视频${videoIndex}”引用。`);
+      toast.success(asset.remoteSource === 'ark'
+        ? `已直接引用历史视频（免上传 TOS），可在提示词中用“视频${videoIndex}”引用。`
+        : `原链接已过期，已自动上传至 TOS 并加入参考区，可在提示词中用“视频${videoIndex}”引用。`);
       requestAnimationFrame(() => document.getElementById('prompt')?.focus());
-    } catch (error) { toast.error(errorMessage(error)); }
+    } catch (error) {
+      const msg = errorMessage(error);
+      if (msg.includes('配置火山引擎 TOS')) setSettingsOpen(true);
+      toast.error(msg);
+    }
   }
   function applyConfig(config: Config) {
     const next = { ...snapshotRef.current, config };

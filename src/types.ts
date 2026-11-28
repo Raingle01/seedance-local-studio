@@ -16,6 +16,7 @@ export type Asset = {
   height?: number;
   duration?: number;
   remoteUrl?: string;
+  remoteSource?: 'ark' | 'tos';
   tos?: AssetTosMeta;
   uploadedAt?: string;
 };

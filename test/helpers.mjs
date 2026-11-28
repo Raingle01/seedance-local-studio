@@ -42,11 +42,16 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
   let mediaDownloads = 0;
   let imageDownloads = 0;
   let brokenImageDownload = false;
+  let expiredVideoUrl = false;
   let imagePolls = 0;
   let hold = false;
   let url;
   const upstream = http.createServer(async (req, res) => {
-    if (req.url === '/fixture.mp4') { mediaDownloads++; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(video); return; }
+    if (req.url === '/fixture.mp4') {
+      if (expiredVideoUrl) { res.writeHead(403); res.end('Expired'); return; }
+      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(); return; }
+      mediaDownloads++; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(video); return;
+    }
     if (req.url === '/fixture.png') { imageDownloads++; res.writeHead(brokenImageDownload ? 503 : 200, { 'Content-Type': 'image/png' }); res.end(brokenImageDownload ? 'temporarily unavailable' : image); return; }
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'POST') {
@@ -85,6 +90,7 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     get imageDownloads() { return imageDownloads; },
     get imagePolls() { return imagePolls; },
     failImageDownload(value) { brokenImageDownload = value; },
+    expireVideoUrl(value) { expiredVideoUrl = value; },
     hold(value) { hold = value; },
     async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, veBin }); base = await listen(app.server, port); },
     async close() { await app.close(); await new Promise(resolve => { upstream.close(resolve); upstream.closeIdleConnections(); }); if (!keepData) await rm(dataDir, { recursive: true, force: true }); },

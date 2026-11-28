@@ -69,6 +69,37 @@ function detectedVideo(bytes) {
   const boxType = bytes.toString('ascii', 4, 8);
   return ['ftyp', 'moov', 'wide', 'mdat', 'free', 'skip', 'pnot'].includes(boxType);
 }
+// 检查历史视频的方舟临时链接是否仍在有效期内且可访问（距过期保留至少 30 分钟安全余量）。
+function parseSignedUrlExpiryMs(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const params = parsed.searchParams;
+    const tosDate = params.get('X-Tos-Date') || params.get('X-Amz-Date');
+    const tosExpires = params.get('X-Tos-Expires') || params.get('X-Amz-Expires');
+    if (tosDate && tosExpires) {
+      const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i.exec(tosDate);
+      const seconds = Number(tosExpires);
+      if (m && Number.isFinite(seconds) && seconds > 0) {
+        const startMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+        return startMs + seconds * 1000;
+      }
+    }
+    const unixExpires = params.get('Expires') || params.get('expires') || params.get('x-expires');
+    if (unixExpires && /^\d{9,13}$/.test(unixExpires)) {
+      const num = Number(unixExpires);
+      return unixExpires.length > 10 ? num : num * 1000;
+    }
+  } catch { /* 非法 URL 按过期处理 */ }
+  return null;
+}
+function isAllowedRemoteProtocol(rawUrl, apiBase) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || (apiBase !== API_BASE && parsed.protocol === 'http:');
+  } catch {
+    return false;
+  }
+}
 function parseOptionalNumber(raw, min, max) {
   if (raw === undefined || raw === null || raw === '') return undefined;
   const value = Number(raw);
@@ -365,6 +396,87 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (!response.ok) throw new AppError(response.status, clean(data.error?.message || data.message || `方舟请求失败（HTTP ${response.status}）。`), data.error?.code || `HTTP_${response.status}`);
     return data;
   }
+  async function probeRemoteVideoUrl(rawUrl, createdAt) {
+    if (typeof rawUrl !== 'string' || !isAllowedRemoteProtocol(rawUrl, apiBase)) return { ok: false };
+    const marginMs = 30 * 60 * 1000; // 距过期不足 30 分钟视为即将过期，避免任务排队中途失效
+    const signedExpiry = parseSignedUrlExpiryMs(rawUrl);
+    if (signedExpiry !== null) {
+      if (signedExpiry - Date.now() <= marginMs) return { ok: false };
+    } else if (createdAt) {
+      const createdMs = Date.parse(createdAt);
+      if (Number.isFinite(createdMs) && Date.now() - createdMs >= 23 * 60 * 60 * 1000) return { ok: false };
+    }
+    try {
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
+      let response = await fetch(rawUrl, { method: 'HEAD', signal });
+      if (response.status === 405) {
+        response = await fetch(rawUrl, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal });
+        await response.body?.cancel().catch(() => {});
+      }
+      if (!response.ok) return { ok: false };
+      const lengthHeader = response.headers.get('content-length');
+      const rangeHeader = response.headers.get('content-range');
+      const totalFromRange = rangeHeader ? Number(rangeHeader.split('/')[1]) : NaN;
+      const contentLength = Number.isFinite(totalFromRange) && totalFromRange > 0
+        ? totalFromRange
+        : (lengthHeader && Number(lengthHeader) > 0 ? Number(lengthHeader) : undefined);
+      return { ok: true, contentLength };
+    } catch {
+      return { ok: false };
+    }
+  }
+  async function uploadLocalVideoAssetToTos(asset, sourcePath, tosConfig) {
+    let sourceStat;
+    try { sourceStat = await stat(sourcePath); }
+    catch { throw new AppError(409, '本机视频文件不存在，请先点击「重新保存」。'); }
+    assert(sourceStat.size > 0 && sourceStat.size <= 200 * MB, '该视频超过参考视频 200MB 上限，无法上传。');
+    const filename = asset.filename || `${asset.id}.mp4`;
+    const targetPath = join(dataDir, 'uploads', filename);
+    const hash = createHash('sha256');
+    if (sourcePath !== targetPath) {
+      const tempPath = `${targetPath}.part`;
+      try {
+        const hasher = new Transform({
+          transform(chunk, _encoding, callback) { hash.update(chunk); callback(null, chunk); },
+        });
+        await pipeline(createReadStream(sourcePath), hasher, createWriteStream(tempPath, { mode: 0o600 }));
+        await rename(tempPath, targetPath);
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        throw error;
+      }
+    } else {
+      for await (const chunk of createReadStream(targetPath)) hash.update(chunk);
+    }
+    const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const tosKey = `${tosConfig.prefix}/${dateFolder}/${filename}`;
+    const uploaded = await putFileToTos({
+      config: tosConfig,
+      key: tosKey,
+      filePath: targetPath,
+      contentType: asset.mime || 'video/mp4',
+      contentLength: sourceStat.size,
+      sha256: hash.digest('hex'),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
+      veBin,
+    });
+    return {
+      ...asset,
+      filename,
+      size: sourceStat.size,
+      url: `/media/uploads/${filename}`,
+      remoteUrl: uploaded.url,
+      remoteSource: 'tos',
+      tos: {
+        bucket: tosConfig.bucket,
+        region: tosConfig.region,
+        endpoint: tosConfig.endpoint,
+        key: uploaded.key,
+        ...(tosConfig.publicBaseUrl ? { publicBaseUrl: tosConfig.publicBaseUrl } : {}),
+      },
+      uploadedAt: new Date().toISOString(),
+    };
+  }
   async function resolveVideoReferenceUrl(asset) {
     const currentTos = effectiveTos();
     // 复用意图或较晚提交时，如果当前 TOS 配置仍匹配该对象，动态刷新预签名链接，避免旧签名或 STS 会话过期。
@@ -375,6 +487,20 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         endpoint: asset.tos.endpoint || currentTos.endpoint,
         publicBaseUrl: asset.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
       }, asset.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
+    }
+    // 历史视频直用方舟 24 小时临时链接时，提交前再校验一次；若已过期则自动补传本机副本到 TOS。
+    if (asset.remoteSource === 'ark') {
+      const probe = await probeRemoteVideoUrl(asset.remoteUrl, asset.sourceCreatedAt);
+      if (probe.ok) return asset.remoteUrl;
+      assert(isTosConfigured(currentTos), '参考视频的方舟临时链接已过期，请先在工作台设置中配置火山引擎 TOS 后重试。', 400);
+      assert(asset.filename, '参考视频的方舟临时链接已过期且缺少本机副本，请重新上传。', 409);
+      const localPath = join(dataDir, 'uploads', asset.filename);
+      const upgraded = await uploadLocalVideoAssetToTos(asset, localPath, currentTos);
+      Object.assign(asset, upgraded);
+      const uploadEntry = db.uploads.find(a => a.id === asset.id);
+      if (uploadEntry && uploadEntry !== asset) Object.assign(uploadEntry, upgraded);
+      await save();
+      return upgraded.remoteUrl;
     }
     return asset.remoteUrl;
   }
@@ -506,88 +632,96 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     return asset;
   }
   async function referenceFromVideo(run) {
-    assert(run.kind !== 'image' && run.status === 'succeeded' && run.result?.localUrl, '视频保存到本机后才能作为参考视频引用，请稍候或重新保存。', 409);
+    assert(run.kind !== 'image' && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
     const id = `generated-video-${run.id}`;
     const inflight = referencingVideos.get(id);
     if (inflight) return inflight;
     const task = (async () => {
       const currentTos = effectiveTos();
       const existing = db.uploads.find(a => a.id === id);
-      if (existing) {
-        // 已上传过且目标桶未变：优先刷新预签名链接后直接复用，避免重复上传。
-        if (existing.tos?.key && isTosConfigured(currentTos) && currentTos.bucket === existing.tos.bucket) {
-          existing.remoteUrl = await resolveTosAccessUrlAsync({
-            ...currentTos,
-            region: existing.tos.region || currentTos.region,
-            endpoint: existing.tos.endpoint || currentTos.endpoint,
-            publicBaseUrl: existing.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
-          }, existing.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
-          await save();
-          return existing;
-        }
-        if (existing.remoteUrl && !isTosConfigured(currentTos)) return existing;
+      const duration = typeof run.result.duration === 'number' && Number.isFinite(run.result.duration)
+        ? Math.round(run.result.duration * 100) / 100
+        : (typeof run.parameters?.duration === 'number' && run.parameters.duration > 0 ? Math.round(run.parameters.duration * 100) / 100 : undefined);
+      const sourceCreatedAt = run.updatedAt || run.createdAt;
+
+      // 1. 若此前已上传过到当前 TOS 桶，直接刷新预签名链接复用。
+      if (existing?.tos?.key && isTosConfigured(currentTos) && currentTos.bucket === existing.tos.bucket) {
+        existing.remoteUrl = await resolveTosAccessUrlAsync({
+          ...currentTos,
+          region: existing.tos.region || currentTos.region,
+          endpoint: existing.tos.endpoint || currentTos.endpoint,
+          publicBaseUrl: existing.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
+        }, existing.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
+        await save();
+        return existing;
       }
-      assert(isTosConfigured(currentTos), '请先在工作台设置中配置火山引擎 TOS 对象存储，才能把历史视频作为参考视频引用。');
-      const sourcePath = join(dataDir, 'videos', `${run.id}.mp4`);
-      let sourceStat;
-      try { sourceStat = await stat(sourcePath); }
-      catch { throw new AppError(409, '本机视频文件不存在，请先点击「重新保存」。'); }
-      assert(sourceStat.size > 0 && sourceStat.size <= 200 * MB, '该视频超过参考视频 200MB 上限，无法引用。');
-      const filename = `${id}.mp4`;
-      const targetPath = join(dataDir, 'uploads', filename);
-      const tempPath = `${targetPath}.part`;
-      const hash = createHash('sha256');
-      try {
-        const hasher = new Transform({
-          transform(chunk, _encoding, callback) {
-            hash.update(chunk);
-            callback(null, chunk);
-          },
-        });
-        await pipeline(createReadStream(sourcePath), hasher, createWriteStream(tempPath, { mode: 0o600 }));
-        await rename(tempPath, targetPath);
-        const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-        const tosKey = `${currentTos.prefix}/${dateFolder}/${filename}`;
-        const uploaded = await putFileToTos({
-          config: currentTos,
-          key: tosKey,
-          filePath: targetPath,
-          contentType: 'video/mp4',
-          contentLength: sourceStat.size,
-          sha256: hash.digest('hex'),
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
-          veBin,
-        });
-        const duration = typeof run.result.duration === 'number' && Number.isFinite(run.result.duration)
-          ? run.result.duration
-          : (typeof run.parameters?.duration === 'number' && run.parameters.duration > 0 ? run.parameters.duration : undefined);
+
+      // 2. 优先检查方舟原始临时链接是否仍在有效期内：有效则免上传 TOS 直接复用。
+      const probe = await probeRemoteVideoUrl(run.result.remoteUrl, sourceCreatedAt);
+      if (probe.ok) {
+        let filename = existing?.filename || '';
+        let size = probe.contentLength || existing?.size || 0;
+        let previewUrl = run.result.remoteUrl;
+        if (run.result.localUrl) {
+          const sourcePath = join(dataDir, 'videos', `${run.id}.mp4`);
+          const targetName = `${id}.mp4`;
+          const targetPath = join(dataDir, 'uploads', targetName);
+          try {
+            const sourceStat = await stat(sourcePath);
+            size = sourceStat.size;
+            if (!existing?.filename) {
+              const tempPath = `${targetPath}.part`;
+              await pipeline(createReadStream(sourcePath), createWriteStream(tempPath, { mode: 0o600 }));
+              await rename(tempPath, targetPath);
+            }
+            filename = targetName;
+            previewUrl = `/media/uploads/${targetName}`;
+          } catch { /* 本地视频尚未就绪时继续用远程地址预览 */ }
+        }
         const asset = {
           id,
           kind: 'video',
           filename,
           name: `生成视频-${run.id.slice(0, 8)}.mp4`,
           mime: 'video/mp4',
-          size: sourceStat.size,
-          ...(duration !== undefined ? { duration: Math.round(duration * 100) / 100 } : {}),
-          url: `/media/uploads/${filename}`,
-          remoteUrl: uploaded.url,
-          tos: {
-            bucket: currentTos.bucket,
-            region: currentTos.region,
-            endpoint: currentTos.endpoint,
-            key: uploaded.key,
-            ...(currentTos.publicBaseUrl ? { publicBaseUrl: currentTos.publicBaseUrl } : {}),
-          },
-          uploadedAt: new Date().toISOString(),
+          size,
+          ...(duration !== undefined ? { duration } : {}),
+          url: previewUrl,
+          remoteUrl: run.result.remoteUrl,
+          remoteSource: 'ark',
+          sourceCreatedAt,
+          uploadedAt: existing?.uploadedAt || new Date().toISOString(),
         };
         const existingIndex = db.uploads.findIndex(a => a.id === id);
         if (existingIndex >= 0) db.uploads[existingIndex] = asset;
         else db.uploads.push(asset);
         await save();
         return asset;
+      }
+
+      // 3. 方舟 24 小时临时链接已过期或不可访问：自动回退将本机副本上传至用户 TOS。
+      assert(run.result.localUrl, '该历史视频的方舟临时链接已过期且未保存到本机，无法作为参考视频引用。', 409);
+      if (!isTosConfigured(currentTos)) {
+        throw new AppError(400, '该历史视频的方舟临时链接已过期，请先在工作台设置中配置火山引擎 TOS，以将本机视频上传后引用。', 'TosRequiredForExpiredVideo');
+      }
+      const sourcePath = join(dataDir, 'videos', `${run.id}.mp4`);
+      const baseAsset = {
+        id,
+        kind: 'video',
+        filename: `${id}.mp4`,
+        name: `生成视频-${run.id.slice(0, 8)}.mp4`,
+        mime: 'video/mp4',
+        ...(duration !== undefined ? { duration } : {}),
+      };
+      try {
+        const asset = await uploadLocalVideoAssetToTos(baseAsset, sourcePath, currentTos);
+        const existingIndex = db.uploads.findIndex(a => a.id === id);
+        if (existingIndex >= 0) db.uploads[existingIndex] = asset;
+        else db.uploads.push(asset);
+        await save();
+        return asset;
       } catch (error) {
-        await unlink(tempPath).catch(() => {});
-        if (!existing) await unlink(targetPath).catch(() => {});
+        if (!existing) await unlink(join(dataDir, 'uploads', `${id}.mp4`)).catch(() => {});
         if (error instanceof AppError) throw error;
         throw new AppError(error.status || 502, clean(error.message || '上传历史视频到 TOS 失败。'), error.code || 'TosUploadFailed');
       }
@@ -826,6 +960,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             ...(height !== undefined ? { height: Math.round(height) } : {}),
             url: `/media/uploads/${filename}`,
             remoteUrl: uploaded.url,
+            remoteSource: 'tos',
             tos: {
               bucket: tosConfig.bucket,
               region: tosConfig.region,
