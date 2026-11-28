@@ -51,6 +51,17 @@ const app = await createApp({
     publicBaseUrl: process.env.COS_PUBLIC_BASE_URL || '',
     urlExpires: process.env.COS_URL_EXPIRES,
   },
+  oss: {
+    accessKeyId: process.env.OSS_ACCESS_KEY_ID || '',
+    accessKeySecret: process.env.OSS_ACCESS_KEY_SECRET || '',
+    securityToken: process.env.OSS_SECURITY_TOKEN || '',
+    bucket: process.env.OSS_BUCKET || '',
+    region: process.env.OSS_REGION || '',
+    endpoint: process.env.OSS_ENDPOINT || '',
+    prefix: process.env.OSS_PREFIX || '',
+    publicBaseUrl: process.env.OSS_PUBLIC_BASE_URL || '',
+    urlExpires: process.env.OSS_URL_EXPIRES,
+  },
 });
 app.server.on('error', error => {
   console.error(error.code === 'EADDRINUSE' ? `端口 ${port} 已被占用。请关闭已运行的实例，或设置 PORT。` : error.message);

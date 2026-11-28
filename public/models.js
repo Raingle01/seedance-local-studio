@@ -31,6 +31,18 @@ export const COS_REGIONS = [
   { id: 'ap-hongkong', label: '中国香港 · ap-hongkong', endpoint: 'cos.ap-hongkong.myqcloud.com' },
   { id: 'ap-singapore', label: '新加坡 · ap-singapore', endpoint: 'cos.ap-singapore.myqcloud.com' },
 ];
+
+// 阿里云对象存储（OSS）常用地域列表
+export const OSS_REGIONS = [
+  { id: 'cn-hangzhou', label: '华东1（杭州）· cn-hangzhou', endpoint: 'oss-cn-hangzhou.aliyuncs.com' },
+  { id: 'cn-shanghai', label: '华东2（上海）· cn-shanghai', endpoint: 'oss-cn-shanghai.aliyuncs.com' },
+  { id: 'cn-beijing', label: '华北2（北京）· cn-beijing', endpoint: 'oss-cn-beijing.aliyuncs.com' },
+  { id: 'cn-shenzhen', label: '华南1（深圳）· cn-shenzhen', endpoint: 'oss-cn-shenzhen.aliyuncs.com' },
+  { id: 'cn-guangzhou', label: '华南3（广州）· cn-guangzhou', endpoint: 'oss-cn-guangzhou.aliyuncs.com' },
+  { id: 'cn-chengdu', label: '西南1（成都）· cn-chengdu', endpoint: 'oss-cn-chengdu.aliyuncs.com' },
+  { id: 'cn-hongkong', label: '中国香港 · cn-hongkong', endpoint: 'oss-cn-hongkong.aliyuncs.com' },
+  { id: 'ap-southeast-1', label: '新加坡 · ap-southeast-1', endpoint: 'oss-ap-southeast-1.aliyuncs.com' },
+];
 export const IMAGE_MODELS = [
   { id: 'doubao-seedream-5-5-261028', name: 'Seedream 5.5', kind: /** @type {'image'} */ ('image'), tag: 'IMAGE', description: '细腻画面、多图融合与连续编辑，支持原生透明 PNG', resolutions: ['1K', '1.5K', '2K'], maxReferences: 10 },
 ];

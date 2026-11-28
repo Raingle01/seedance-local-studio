@@ -116,7 +116,7 @@ export function useStudio() {
     const storageLabel = objectStorage?.label || '火山引擎 TOS';
     if (!storageConfigured) {
       setSettingsOpen(true);
-      toast.info('请先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS），才能上传参考视频。');
+      toast.info('请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），才能上传参考视频。');
       return;
     }
     const destination = activeRef.current;
@@ -322,7 +322,7 @@ export function useStudio() {
       }, models));
       storage.set('selected-model', targetSpec.id);
       storage.set('selected-video-model', targetSpec.id);
-      const sourceLabel = asset.remoteSource === 'cos' ? '腾讯云 COS' : '火山引擎 TOS';
+      const sourceLabel = asset.remoteSource === 'cos' ? '腾讯云 COS' : asset.remoteSource === 'oss' ? '阿里云 OSS' : '火山引擎 TOS';
       toast.success(asset.remoteSource === 'ark'
         ? `已直接引用历史视频（免上传对象存储），可在提示词中用“视频${videoIndex}”引用。`
         : `原链接已过期，已自动上传至${sourceLabel}并加入参考区，可在提示词中用“视频${videoIndex}”引用。`);

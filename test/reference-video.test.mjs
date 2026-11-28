@@ -10,6 +10,7 @@ import { MODELS, DEFAULT_IMAGE_MODEL } from '../public/models.js';
 import { validateGeneration } from '../server/app.mjs';
 import { resolveTosAccessUrl, signTosPresignedGetUrl, signTosRequestHeaders } from '../server/tos.mjs';
 import { resolveCosAccessUrl, signCosAuthorization, signCosPresignedGetUrl } from '../server/cos.mjs';
+import { resolveOssAccessUrl, signOssPresignedGetUrl, signOssRequestHeaders } from '../server/oss.mjs';
 
 // 构造合法的 MP4 (ISO BMFF ftyp box) 测试字节。
 function mp4(extraBytes = 1024) {
@@ -552,4 +553,133 @@ test('腾讯云 COS 端到端：保存配置、测试连接、上传参考视频
   const cleared = await request(f.base, '/api/settings', { clearCos: true }, 'PUT');
   assert.equal(cleared.status, 200);
   assert.equal(cleared.data.cos.configured, false);
+});
+
+test('阿里云 OSS V4 签名与预签名 GET 链接符合 OSS4-HMAC-SHA256 规范', () => {
+  const fixedDate = new Date('2026-11-28T03:44:20.000Z');
+  const signed = signOssRequestHeaders({
+    method: 'PUT',
+    endpoint: 'oss-cn-hangzhou.aliyuncs.com',
+    region: 'oss-cn-hangzhou', // 兼容误带 oss- 前缀的 Region
+    bucket: 'demo-oss-bucket',
+    key: 'seedance-refs/20261128/clip 1.mp4',
+    accessKeyId: 'LTAI_OSS_TEST',
+    accessKeySecret: 'SK_OSS_TEST',
+    contentType: 'video/mp4',
+    date: fixedDate,
+  });
+  assert.equal(signed.url, 'https://demo-oss-bucket.oss-cn-hangzhou.aliyuncs.com/seedance-refs/20261128/clip%201.mp4');
+  assert.equal(signed.headers['x-oss-date'], '20261128T034420Z');
+  assert.equal(signed.headers['x-oss-content-sha256'], 'UNSIGNED-PAYLOAD');
+  assert.match(signed.headers.Authorization, /^OSS4-HMAC-SHA256 Credential=LTAI_OSS_TEST\/20261128\/cn-hangzhou\/oss\/aliyun_v4_request,Signature=[0-9a-f]{64}$/);
+  assert.equal(signed.canonicalRequest.split('\n')[1], '/demo-oss-bucket/seedance-refs/20261128/clip%201.mp4');
+
+  // 按 aliyun_v4 密钥派生规范独立重算 HMAC-SHA256，验证字节级一致。
+  const kDate = createHmac('sha256', 'aliyun_v4SK_OSS_TEST').update('20261128').digest();
+  const kRegion = createHmac('sha256', kDate).update('cn-hangzhou').digest();
+  const kService = createHmac('sha256', kRegion).update('oss').digest();
+  const kSigning = createHmac('sha256', kService).update('aliyun_v4_request').digest();
+  const expectedSig = createHmac('sha256', kSigning).update(signed.stringToSign).digest('hex');
+  assert.equal(signed.signature, expectedSig);
+
+  const presigned = signOssPresignedGetUrl({
+    endpoint: 'oss-cn-hangzhou.aliyuncs.com',
+    region: 'cn-hangzhou',
+    bucket: 'demo-oss-bucket',
+    key: 'seedance-refs/test.mp4',
+    accessKeyId: 'LTAI_OSS_TEST',
+    accessKeySecret: 'SK_OSS_TEST',
+    expires: 7200,
+    date: fixedDate,
+  });
+  const parsed = new URL(presigned);
+  assert.equal(parsed.origin, 'https://demo-oss-bucket.oss-cn-hangzhou.aliyuncs.com');
+  assert.equal(parsed.searchParams.get('x-oss-signature-version'), 'OSS4-HMAC-SHA256');
+  assert.equal(parsed.searchParams.get('x-oss-credential'), 'LTAI_OSS_TEST/20261128/cn-hangzhou/oss/aliyun_v4_request');
+  assert.equal(parsed.searchParams.get('x-oss-date'), '20261128T034420Z');
+  assert.equal(parsed.searchParams.get('x-oss-expires'), '7200');
+  assert.match(parsed.searchParams.get('x-oss-signature'), /^[0-9a-f]{64}$/);
+
+  const custom = resolveOssAccessUrl({
+    endpoint: 'oss-cn-hangzhou.aliyuncs.com',
+    region: 'cn-hangzhou',
+    bucket: 'demo-oss-bucket',
+    accessKeyId: 'LTAI_OSS_TEST',
+    accessKeySecret: 'SK_OSS_TEST',
+    publicBaseUrl: 'https://oss-cdn.example.com/assets',
+  }, 'seedance-refs/test.mp4', fixedDate);
+  assert.equal(custom, 'https://oss-cdn.example.com/assets/seedance-refs/test.mp4');
+});
+
+test('阿里云 OSS 端到端：保存配置、测试连接、上传参考视频、提交方舟与过期历史视频补传', async t => {
+  const ossServer = await mockTosServer(); t.after(() => ossServer.close());
+  const sampleVideo = mp4(3072);
+  const f = await fixture({ video: sampleVideo }); t.after(() => f.close());
+
+  // 配置阿里云 OSS（自动规范化误带 oss- 前缀的 region，并严禁回传密钥）。
+  const saved = await request(f.base, '/api/settings', {
+    storageProvider: 'oss',
+    oss: {
+      accessKeyId: 'LTAI_PRIVATE_OSS_ID',
+      accessKeySecret: 'SK_PRIVATE_OSS_SECRET',
+      bucket: 'studio-oss-bucket',
+      region: 'oss-cn-hangzhou',
+      endpoint: ossServer.baseUrl,
+      prefix: 'oss-clips',
+    },
+  }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.storage.provider, 'oss');
+  assert.equal(saved.data.storage.configured, true);
+  assert.equal(saved.data.oss.configured, true);
+  assert.equal(saved.data.oss.bucket, 'studio-oss-bucket');
+  assert.equal(saved.data.oss.region, 'cn-hangzhou');
+  assert.equal(JSON.stringify(saved.data).includes('LTAI_PRIVATE_OSS_ID'), false);
+  assert.equal(JSON.stringify(saved.data).includes('SK_PRIVATE_OSS_SECRET'), false);
+
+  // 测试 OSS 连接（HeadBucket）。
+  const tested = await request(f.base, '/api/oss/test', {});
+  assert.equal(tested.status, 200);
+  assert.equal(tested.data.ok, true);
+  assert.equal(tested.data.provider, 'oss');
+  assert.match(ossServer.requests[0].headers.authorization, /^OSS4-HMAC-SHA256 /);
+
+  // 上传本地视频到阿里云 OSS，返回可读取的预签名链接。
+  const uploadRes = await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('oss参考.mp4'), 'X-Video-Duration': '7' },
+    body: sampleVideo,
+  });
+  assert.equal(uploadRes.status, 201);
+  const videoAsset = await uploadRes.json();
+  assert.equal(videoAsset.remoteSource, 'oss');
+  assert.equal(videoAsset.oss.bucket, 'studio-oss-bucket');
+  assert.match(videoAsset.remoteUrl, /\/studio-oss-bucket\/oss-clips\/\d{8}\/.*\.mp4\?.*x-oss-signature-version=OSS4-HMAC-SHA256.*x-oss-signature=/);
+  const downloaded = await fetch(videoAsset.remoteUrl);
+  assert.equal(downloaded.status, 200);
+  assert.equal(Buffer.from(await downloaded.arrayBuffer()).equals(sampleVideo), true);
+
+  // 提交视频生成任务，确认方舟收到 OSS 预签名 video_url。
+  const gen = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '参考视频1的画面节奏',
+    assetIds: [videoAsset.id],
+  });
+  assert.equal(gen.status, 202);
+  const done = await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  assert.equal(f.calls[0].body.content[1].type, 'video_url');
+  assert.equal(f.calls[0].body.content[1].role, 'reference_video');
+  assert.match(f.calls[0].body.content[1].video_url.url, /x-oss-signature-version=OSS4-HMAC-SHA256/);
+
+  // 历史生成视频原方舟链接过期后，自动回退上传到当前启用的阿里云 OSS。
+  f.expireVideoUrl(true);
+  const expiredRef = await request(f.base, `/api/tasks/${done.conversations[0].runs[0].id}/reference`);
+  assert.equal(expiredRef.status, 200);
+  assert.equal(expiredRef.data.remoteSource, 'oss');
+  assert.match(expiredRef.data.remoteUrl, /x-oss-signature-version=OSS4-HMAC-SHA256/);
+
+  // 清除已保存 OSS 配置。
+  const cleared = await request(f.base, '/api/settings', { clearOss: true }, 'PUT');
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.oss.configured, false);
 });

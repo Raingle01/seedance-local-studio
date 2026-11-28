@@ -37,7 +37,7 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
   useEffect(() => { setVideoError(false); }, [source]);
   async function copyVideoUrl(url?: string, source?: string) {
     if (!url) return;
-    const label = source === 'cos' ? 'COS' : source === 'ark' ? '方舟' : 'TOS';
+    const label = source === 'cos' ? 'COS' : source === 'oss' ? 'OSS' : source === 'ark' ? '方舟' : 'TOS';
     try { await navigator.clipboard.writeText(url); toast.success(`已复制参考视频的 ${label} 访问链接`); }
     catch { toast.error('无法访问剪贴板，请手动复制。'); }
   }

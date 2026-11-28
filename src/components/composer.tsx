@@ -62,7 +62,7 @@ export function Composer({ studio }: { studio: Studio }) {
   const supportsRefVideo = !imageMode && (model.maxVideoReferences || 0) > 0;
   const storageConfig = studio.snapshot.config.storage;
   const storageConfigured = Boolean(storageConfig ? storageConfig.configured : studio.snapshot.config.tos?.configured);
-  const storageShortName = storageConfig?.provider === 'cos' ? 'COS' : 'TOS';
+  const storageShortName = storageConfig?.provider === 'cos' ? 'COS' : storageConfig?.provider === 'oss' ? 'OSS' : 'TOS';
   const storageLabel = storageConfig?.label || '火山引擎 TOS';
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -94,7 +94,7 @@ export function Composer({ studio }: { studio: Studio }) {
   }, []);
   async function copyVideoUrl(url?: string, source?: string) {
     if (!url) return;
-    const label = source === 'cos' ? 'COS' : source === 'ark' ? '方舟' : 'TOS';
+    const label = source === 'cos' ? 'COS' : source === 'oss' ? 'OSS' : source === 'ark' ? '方舟' : 'TOS';
     try {
       await navigator.clipboard.writeText(url);
       toast.success(`已复制参考视频的 ${label} 访问链接`);
@@ -105,7 +105,7 @@ export function Composer({ studio }: { studio: Studio }) {
   function triggerVideoPicker() {
     if (!storageConfigured) {
       studio.setSettingsOpen(true);
-      toast.info('请先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS），才能上传参考视频。');
+      toast.info('请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），才能上传参考视频。');
       return;
     }
     videoInput.current?.click();
@@ -134,7 +134,7 @@ export function Composer({ studio }: { studio: Studio }) {
           <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-1 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
             <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
           {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />添加参考视频{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || model.maxVideoReferences}</span> : null}{!storageConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
-            <TooltipContent className="max-w-72 text-xs">{storageConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${model.maxVideoReferences} 段（总时长 ≤ ${model.maxTotalVideoDuration} 秒）。上传后会先推送至${storageLabel}并返回访问链接。` : '需要先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS），点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
+            <TooltipContent className="max-w-72 text-xs">{storageConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${model.maxVideoReferences} 段（总时长 ≤ ${model.maxTotalVideoDuration} 秒）。上传后会先推送至${storageLabel}并返回访问链接。` : '需要先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
 
         </CardHeader>
@@ -146,7 +146,7 @@ export function Composer({ studio }: { studio: Studio }) {
               {isVideo ? <div className="relative h-16 w-[104px] overflow-hidden rounded-md border border-border bg-black/80">
                 <video muted playsInline preload="metadata" src={asset.url} className="h-full w-full object-cover" />
                 {asset.duration ? <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[8px] tabular-nums text-white/90">{formatVideoDuration(asset.duration)}</span> : null}
-                {asset.remoteUrl ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="secondary" size="icon" className="absolute bottom-1 right-1 size-5 rounded bg-black/75 text-white hover:bg-black [&_svg]:size-3" aria-label={`复制 ${label} 的访问链接`} onClick={() => void copyVideoUrl(asset.remoteUrl, asset.remoteSource)}><Link2 /></Button></TooltipTrigger><TooltipContent className="max-w-72 break-all text-[10px]">{asset.remoteSource === 'ark' ? '点击复制方舟直用链接（约 24 小时有效，过期提交时自动补传对象存储）：' : asset.remoteSource === 'cos' ? '点击复制腾讯云 COS 访问链接：' : '点击复制火山引擎 TOS 访问链接：'}{asset.remoteUrl}</TooltipContent></Tooltip> : null}
+                {asset.remoteUrl ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="secondary" size="icon" className="absolute bottom-1 right-1 size-5 rounded bg-black/75 text-white hover:bg-black [&_svg]:size-3" aria-label={`复制 ${label} 的访问链接`} onClick={() => void copyVideoUrl(asset.remoteUrl, asset.remoteSource)}><Link2 /></Button></TooltipTrigger><TooltipContent className="max-w-72 break-all text-[10px]">{asset.remoteSource === 'ark' ? '点击复制方舟直用链接（约 24 小时有效，过期提交时自动补传对象存储）：' : asset.remoteSource === 'cos' ? '点击复制腾讯云 COS 访问链接：' : asset.remoteSource === 'oss' ? '点击复制阿里云 OSS 访问链接：' : '点击复制火山引擎 TOS 访问链接：'}{asset.remoteUrl}</TooltipContent></Tooltip> : null}
               </div> : <img className="checkerboard h-16 w-[68px] rounded-md border border-border object-cover" src={asset.url} alt={asset.name} />}
               <Button type="button" variant="secondary" size="icon" className="absolute -right-1.5 -top-1.5 size-5 rounded-full border border-border shadow-sm [&_svg]:size-3" aria-label={`移除${label}`} onClick={() => studio.updateDraft(previous => normalizeDraft({ ...previous, assets: previous.assets.filter((_, index) => index !== i) }, studio.snapshot.config.models))}><X /></Button>
               <p className="truncate pb-1 pt-1.5 text-center text-[9px] text-muted-foreground" title={asset.remoteUrl || asset.name}>{label}</p>

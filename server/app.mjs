@@ -10,6 +10,7 @@ import { imageSize } from 'image-size';
 import { MODELS, ALL_MODELS, IMAGE_MODELS, IMAGE_SIZES, DEFAULT_MODEL, getModel } from '../public/models.js';
 import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrlAsync, testTosConnection } from './tos.mjs';
 import { defaultCosEndpoint, isCosConfigured, normalizeCosConfig, putFileToCos, resolveCosAccessUrl, testCosConnection } from './cos.mjs';
+import { defaultOssEndpoint, isOssConfigured, normalizeOssConfig, normalizeOssRegion, putFileToOss, resolveOssAccessUrl, testOssConnection } from './oss.mjs';
 
 export const MODEL = DEFAULT_MODEL;
 const API_BASE = 'https://ark.cn-beijing.volces.com/api/v3';
@@ -75,8 +76,8 @@ function parseSignedUrlExpiryMs(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     const params = parsed.searchParams;
-    const tosDate = params.get('X-Tos-Date') || params.get('X-Amz-Date');
-    const tosExpires = params.get('X-Tos-Expires') || params.get('X-Amz-Expires');
+    const tosDate = params.get('X-Tos-Date') || params.get('X-Amz-Date') || params.get('x-oss-date');
+    const tosExpires = params.get('X-Tos-Expires') || params.get('X-Amz-Expires') || params.get('x-oss-expires');
     if (tosDate && tosExpires) {
       const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i.exec(tosDate);
       const seconds = Number(tosExpires);
@@ -252,6 +253,71 @@ function validateCosInput(input, fallback = {}) {
   }
   return next;
 }
+function validateOssInput(input, fallback = {}) {
+  assert(input && typeof input === 'object' && !Array.isArray(input), '阿里云 OSS 配置格式不正确。');
+  const next = { ...fallback };
+  for (const field of ['accessKeyId', 'accessKeySecret', 'securityToken']) {
+    if (input[field] !== undefined) {
+      assert(typeof input[field] === 'string' && input[field].length <= 4096, `OSS ${field} 格式不正确。`);
+      const value = input[field].trim();
+      if (value) {
+        assert(!/\s/.test(value), `OSS ${field} 不能包含空白字符。`);
+        next[field] = value;
+      } else if (field === 'securityToken') {
+        delete next[field];
+      }
+    }
+  }
+  if (input.bucket !== undefined) {
+    assert(typeof input.bucket === 'string', 'OSS Bucket 必须是字符串。');
+    const bucket = input.bucket.trim();
+    assert(!bucket || /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket), 'OSS Bucket 名称需为 3–63 位小写字母、数字或短横线。');
+    next.bucket = bucket;
+  }
+  if (input.region !== undefined) {
+    assert(typeof input.region === 'string', 'OSS Region 必须是字符串。');
+    const rawRegion = input.region.trim();
+    const region = rawRegion ? normalizeOssRegion(rawRegion) : '';
+    assert(!region || /^[a-z0-9-]{2,40}$/.test(region), 'OSS Region 格式不正确（例如 cn-hangzhou）。');
+    next.region = region || 'cn-hangzhou';
+  }
+  if (input.endpoint !== undefined) {
+    assert(typeof input.endpoint === 'string', 'OSS Endpoint 必须是字符串。');
+    const endpoint = input.endpoint.trim();
+    if (endpoint) {
+      let parsed;
+      try { parsed = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`); }
+      catch { throw new AppError(400, 'OSS Endpoint 格式不正确。'); }
+      assert(['https:', 'http:'].includes(parsed.protocol) && Boolean(parsed.hostname), 'OSS Endpoint 格式不正确。');
+      next.endpoint = endpoint;
+    } else {
+      next.endpoint = defaultOssEndpoint(next.region || 'cn-hangzhou');
+    }
+  }
+  if (input.prefix !== undefined) {
+    assert(typeof input.prefix === 'string' && input.prefix.length <= 200, 'OSS 路径前缀长度不能超过 200 个字符。');
+    const prefix = input.prefix.trim().replace(/^\/+|\/+$/g, '');
+    assert(!prefix || !prefix.includes('..'), 'OSS 路径前缀不能包含 .. 。');
+    next.prefix = prefix || 'seedance-refs';
+  }
+  if (input.publicBaseUrl !== undefined) {
+    assert(typeof input.publicBaseUrl === 'string' && input.publicBaseUrl.length <= 500, '自定义访问域名格式不正确。');
+    const publicBaseUrl = input.publicBaseUrl.trim().replace(/\/+$/, '');
+    if (publicBaseUrl) {
+      let parsed;
+      try { parsed = new URL(publicBaseUrl); }
+      catch { throw new AppError(400, '自定义访问域名需填写完整的 https:// 地址。'); }
+      assert(['https:', 'http:'].includes(parsed.protocol), '自定义访问域名需使用 http:// 或 https:// 协议。');
+    }
+    next.publicBaseUrl = publicBaseUrl;
+  }
+  if (input.urlExpires !== undefined && input.urlExpires !== '') {
+    const expires = Number(input.urlExpires);
+    assert(Number.isInteger(expires) && expires >= 60 && expires <= 604800, '预签名链接有效期应为 60–604800 秒（最长 7 天）。');
+    next.urlExpires = expires;
+  }
+  return next;
+}
 function dimensions(bytes) {
   try { const { width, height } = imageSize(bytes); assert(width > 0 && height > 0, '图片尺寸无效。'); return { width, height }; }
   catch { throw new AppError(400, '无法读取图片尺寸，请选择有效图片。'); }
@@ -359,7 +425,7 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   };
 }
 
-export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000 } = {}) {
+export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000 } = {}) {
   for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
@@ -371,7 +437,8 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   let settings = await loadJSON(settingsPath, {});
   const envTos = normalizeTosConfig(tos);
   const envCos = normalizeCosConfig(cos);
-  const envStorageProvider = ['tos', 'cos'].includes(storageProvider) ? storageProvider : '';
+  const envOss = normalizeOssConfig(oss);
+  const envStorageProvider = ['tos', 'cos', 'oss'].includes(storageProvider) ? storageProvider : '';
   const listeners = new Set();
   const operations = new Set();
   const polling = new Set();
@@ -415,21 +482,34 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       urlExpires: saved.urlExpires ?? envCos.urlExpires,
     });
   };
+  const effectiveOss = () => {
+    const saved = settings.oss || {};
+    return normalizeOssConfig({
+      accessKeyId: saved.accessKeyId || envOss.accessKeyId,
+      accessKeySecret: saved.accessKeySecret || envOss.accessKeySecret,
+      securityToken: saved.securityToken ?? envOss.securityToken,
+      bucket: saved.bucket || envOss.bucket,
+      region: saved.region || envOss.region,
+      endpoint: saved.endpoint || (saved.region ? defaultOssEndpoint(saved.region) : envOss.endpoint),
+      prefix: saved.prefix || envOss.prefix,
+      publicBaseUrl: saved.publicBaseUrl !== undefined ? saved.publicBaseUrl : envOss.publicBaseUrl,
+      urlExpires: saved.urlExpires ?? envOss.urlExpires,
+    });
+  };
   const activeStorage = () => {
     const currentTos = effectiveTos();
     const currentCos = effectiveCos();
+    const currentOss = effectiveOss();
     const tosReady = isTosConfigured(currentTos);
     const cosReady = isCosConfigured(currentCos);
-    let provider = ['tos', 'cos'].includes(settings.storageProvider)
+    const ossReady = isOssConfigured(currentOss);
+    const provider = ['tos', 'cos', 'oss'].includes(settings.storageProvider)
       ? settings.storageProvider
-      : envStorageProvider || (cosReady && !tosReady ? 'cos' : 'tos');
-    const configured = provider === 'cos' ? cosReady : tosReady;
-    return {
-      provider,
-      configured,
-      label: provider === 'cos' ? '腾讯云 COS' : '火山引擎 TOS',
-      config: provider === 'cos' ? currentCos : currentTos,
-    };
+      : envStorageProvider || (tosReady ? 'tos' : cosReady ? 'cos' : ossReady ? 'oss' : 'tos');
+    const configured = provider === 'cos' ? cosReady : provider === 'oss' ? ossReady : tosReady;
+    const label = provider === 'cos' ? '腾讯云 COS' : provider === 'oss' ? '阿里云 OSS' : '火山引擎 TOS';
+    const config = provider === 'cos' ? currentCos : provider === 'oss' ? currentOss : currentTos;
+    return { provider, configured, label, config };
   };
   const tosPublicConfig = () => {
     const current = effectiveTos();
@@ -467,14 +547,33 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       urlExpires: current.urlExpires,
     };
   };
+  const ossPublicConfig = () => {
+    const current = effectiveOss();
+    const hasSaved = Boolean(settings.oss && Object.keys(settings.oss).length);
+    const hasEnv = isOssConfigured(envOss) || Boolean(envOss.accessKeyId || envOss.accessKeySecret || envOss.bucket);
+    return {
+      configured: isOssConfigured(current),
+      source: hasSaved ? 'settings' : hasEnv ? 'environment' : null,
+      hasAccessKeyId: Boolean(current.accessKeyId),
+      hasAccessKeySecret: Boolean(current.accessKeySecret),
+      bucket: current.bucket,
+      region: current.region,
+      endpoint: current.endpoint,
+      prefix: current.prefix,
+      publicBaseUrl: current.publicBaseUrl,
+      urlExpires: current.urlExpires,
+    };
+  };
   const clean = value => {
     let message = String(value ?? '未知错误').slice(0, 2000);
     const currentTos = effectiveTos();
     const currentCos = effectiveCos();
+    const currentOss = effectiveOss();
     for (const secret of [
       key(), apiKey,
       currentTos.accessKeyId, currentTos.secretAccessKey, currentTos.securityToken, envTos.accessKeyId, envTos.secretAccessKey,
       currentCos.secretId, currentCos.secretKey, currentCos.securityToken, envCos.secretId, envCos.secretKey,
+      currentOss.accessKeyId, currentOss.accessKeySecret, currentOss.securityToken, envOss.accessKeyId, envOss.accessKeySecret,
     ]) {
       if (secret) message = message.split(secret).join('[已隐藏]');
     }
@@ -498,6 +597,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       storage: { provider: storage.provider, configured: storage.configured, label: storage.label },
       tos: tosPublicConfig(),
       cos: cosPublicConfig(),
+      oss: ossPublicConfig(),
     };
   };
   const snapshot = () => ({ conversations: db.conversations, folders: db.folders, config: config() });
@@ -598,16 +698,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         contentLength: sourceStat.size,
         signal,
       })
-      : await putFileToTos({
-        config: storage.config,
-        key: objectKey,
-        filePath: targetPath,
-        contentType: asset.mime || 'video/mp4',
-        contentLength: sourceStat.size,
-        sha256: hash.digest('hex'),
-        signal,
-        veBin,
-      });
+      : storage.provider === 'oss'
+        ? await putFileToOss({
+          config: storage.config,
+          key: objectKey,
+          filePath: targetPath,
+          contentType: asset.mime || 'video/mp4',
+          contentLength: sourceStat.size,
+          signal,
+        })
+        : await putFileToTos({
+          config: storage.config,
+          key: objectKey,
+          filePath: targetPath,
+          contentType: asset.mime || 'video/mp4',
+          contentLength: sourceStat.size,
+          sha256: hash.digest('hex'),
+          signal,
+          veBin,
+        });
     const meta = {
       bucket: storage.config.bucket,
       region: storage.config.region,
@@ -624,14 +733,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       remoteSource: storage.provider,
       uploadedAt: new Date().toISOString(),
     };
-    if (storage.provider === 'cos') { next.cos = meta; delete next.tos; }
-    else { next.tos = meta; delete next.cos; }
+    delete next.tos;
+    delete next.cos;
+    delete next.oss;
+    next[storage.provider] = meta;
     return next;
   }
   async function resolveVideoReferenceUrl(asset) {
     const currentTos = effectiveTos();
     const currentCos = effectiveCos();
-    // 复用意图或较晚提交时，若对象仍匹配当前已配置的 COS / TOS，动态刷新预签名链接。
+    const currentOss = effectiveOss();
+    // 复用意图或较晚提交时，若对象仍匹配当前已配置的 OSS / COS / TOS，动态刷新预签名链接。
+    if (asset.oss?.key && isOssConfigured(currentOss) && currentOss.bucket === asset.oss.bucket) {
+      return resolveOssAccessUrl({
+        ...currentOss,
+        region: asset.oss.region || currentOss.region,
+        endpoint: asset.oss.endpoint || currentOss.endpoint,
+        publicBaseUrl: asset.oss.publicBaseUrl ?? currentOss.publicBaseUrl,
+      }, asset.oss.key);
+    }
     if (asset.cos?.key && isCosConfigured(currentCos) && currentCos.bucket === asset.cos.bucket) {
       return resolveCosAccessUrl({
         ...currentCos,
@@ -653,7 +773,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       const probe = await probeRemoteVideoUrl(asset.remoteUrl, asset.sourceCreatedAt);
       if (probe.ok) return asset.remoteUrl;
       const storage = activeStorage();
-      assert(storage.configured, '参考视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS）后重试。', 400);
+      assert(storage.configured, '参考视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS）后重试。', 400);
       assert(asset.filename, '参考视频的方舟临时链接已过期且缺少本机副本，请重新上传。', 409);
       const localPath = join(dataDir, 'uploads', asset.filename);
       const upgraded = await uploadLocalVideoAssetToStorage(asset, localPath, storage);
@@ -805,7 +925,17 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         : (typeof run.parameters?.duration === 'number' && run.parameters.duration > 0 ? Math.round(run.parameters.duration * 100) / 100 : undefined);
       const sourceCreatedAt = run.updatedAt || run.createdAt;
 
-      // 1. 若此前已上传过到当前启用的对象存储桶（COS 或 TOS），直接刷新预签名链接复用。
+      // 1. 若此前已上传过到当前启用的对象存储桶（OSS / COS / TOS），直接刷新预签名链接复用。
+      if (storage.configured && storage.provider === 'oss' && existing?.oss?.key && storage.config.bucket === existing.oss.bucket) {
+        existing.remoteUrl = resolveOssAccessUrl({
+          ...storage.config,
+          region: existing.oss.region || storage.config.region,
+          endpoint: existing.oss.endpoint || storage.config.endpoint,
+          publicBaseUrl: existing.oss.publicBaseUrl ?? storage.config.publicBaseUrl,
+        }, existing.oss.key);
+        await save();
+        return existing;
+      }
       if (storage.configured && storage.provider === 'cos' && existing?.cos?.key && storage.config.bucket === existing.cos.bucket) {
         existing.remoteUrl = resolveCosAccessUrl({
           ...storage.config,
@@ -873,7 +1003,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       // 3. 方舟 24 小时临时链接已过期或不可访问：自动回退将本机副本上传至当前启用的对象存储。
       assert(run.result.localUrl, '该历史视频的方舟临时链接已过期且未保存到本机，无法作为参考视频引用。', 409);
       if (!storage.configured) {
-        throw new AppError(400, '该历史视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS 或腾讯云 COS），以将本机视频上传后引用。', 'TosRequiredForExpiredVideo');
+        throw new AppError(400, '该历史视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），以将本机视频上传后引用。', 'TosRequiredForExpiredVideo');
       }
       const sourcePath = join(dataDir, 'videos', `${run.id}.mp4`);
       const baseAsset = {
@@ -1053,7 +1183,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           updated.modelProfile = input.modelProfile;
         }
         if (input.storageProvider !== undefined) {
-          assert(['tos', 'cos'].includes(input.storageProvider), '对象存储服务商仅支持 tos（火山引擎 TOS）或 cos（腾讯云 COS）。');
+          assert(['tos', 'cos', 'oss'].includes(input.storageProvider), '对象存储服务商仅支持 tos（火山引擎 TOS）、cos（腾讯云 COS）或 oss（阿里云 OSS）。');
           updated.storageProvider = input.storageProvider;
         }
         if (input.clearTos === true) delete updated.tos;
@@ -1063,6 +1193,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         if (input.clearCos === true) delete updated.cos;
         if (input.cos !== undefined) {
           updated.cos = validateCosInput(input.cos, updated.cos || {});
+        }
+        if (input.clearOss === true) delete updated.oss;
+        if (input.oss !== undefined) {
+          updated.oss = validateOssInput(input.oss, updated.oss || {});
         }
         const operation = settingsQueue.catch(() => {}).then(() => atomicJSON(settingsPath, updated));
         settingsQueue = operation;
@@ -1086,6 +1220,14 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const candidate = input.cos ? normalizeCosConfig(validateCosInput(input.cos, current)) : current;
         assert(isCosConfigured(candidate), '请填写完整的腾讯云 COS SecretId、SecretKey、Bucket 和 Region。');
         const result = await testCosConnection({ config: candidate, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]) });
+        return json(res, 200, result);
+      }
+      if (path === '/api/oss/test' && req.method === 'POST') {
+        const input = await jsonBody(req);
+        const current = effectiveOss();
+        const candidate = input.oss ? normalizeOssConfig(validateOssInput(input.oss, current)) : current;
+        assert(isOssConfigured(candidate), '请填写完整的阿里云 OSS AccessKey ID、AccessKey Secret、Bucket 和 Region。');
+        const result = await testOssConnection({ config: candidate, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]) });
         return json(res, 200, result);
       }
       if (path === '/api/uploads/video' && req.method === 'POST') {
@@ -1130,16 +1272,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
               contentLength: size,
               signal,
             })
-            : await putFileToTos({
-              config: storage.config,
-              key: objectKey,
-              filePath: target,
-              contentType: mime,
-              contentLength: size,
-              sha256: hash.digest('hex'),
-              signal,
-              veBin,
-            });
+            : storage.provider === 'oss'
+              ? await putFileToOss({
+                config: storage.config,
+                key: objectKey,
+                filePath: target,
+                contentType: mime,
+                contentLength: size,
+                signal,
+              })
+              : await putFileToTos({
+                config: storage.config,
+                key: objectKey,
+                filePath: target,
+                contentType: mime,
+                contentLength: size,
+                sha256: hash.digest('hex'),
+                signal,
+                veBin,
+              });
           let name = `参考视频.${ext}`;
           try { name = decodeURIComponent(req.headers['x-file-name'] || name).slice(0, 200); } catch { /* 使用默认名称 */ }
           const duration = parseOptionalNumber(req.headers['x-video-duration'], 0.1, 600);
@@ -1165,7 +1316,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             url: `/media/uploads/${filename}`,
             remoteUrl: uploaded.url,
             remoteSource: storage.provider,
-            ...(storage.provider === 'cos' ? { cos: storageMeta } : { tos: storageMeta }),
+            [storage.provider]: storageMeta,
             uploadedAt: new Date().toISOString(),
           };
           db.uploads.push(asset);
