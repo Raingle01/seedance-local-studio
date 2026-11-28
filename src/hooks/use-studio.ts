@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, ALL_MODELS, MODELS } from '../../public/models.js';
 import { api, assetFitsModel, assetLimit, draftKey, errorMessage, imageDefaults, isVideoAsset, normalizeDraft, readDraft, storage, validateImage, validateVideo, videoAssetLimit } from '@/lib/studio';
+import type { HistoryImageItem } from '@/lib/history-images';
 import type { Asset, Config, Draft, ImageRun, Model, Run, Snapshot, VideoModel, VideoRun } from '@/types';
 
 const initialSnapshot: Snapshot = { conversations: [], folders: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
@@ -274,6 +275,124 @@ export function useStudio() {
       requestAnimationFrame(() => document.getElementById('prompt')?.focus());
     } catch (error) { toast.error(errorMessage(error)); }
   }
+  async function referenceImage(run: ImageRun) {
+    const destination = activeRef.current;
+    try {
+      const asset = await api<Asset>(`/api/tasks/${run.id}/reference`, { method: 'POST' });
+      if (activeRef.current !== destination) return;
+      const models = snapshotRef.current.config.models;
+      let current = draftRef.current;
+      const spec = models.find(m => m.id === current.model) || MODELS[0];
+      if (!assetFitsModel(asset, spec)) {
+        toast.error(spec.kind === 'image'
+          ? '这张图片的尺寸不符合当前生图模型的参考图限制。'
+          : '这张图片的尺寸或比例不符合当前视频模型的参考图要求（需 300–6000px，宽高比 0.4–2.5）。');
+        return;
+      }
+      if (spec.kind !== 'image' && !spec.maxReferences) {
+        current = normalizeDraft({ ...current, parameters: { ...current.parameters, mode: 'frames' } }, models);
+      }
+      const framesMode = spec.kind !== 'image' && current.parameters.mode === 'frames';
+      const existingImages = current.assets.filter(item => !isVideoAsset(item));
+      if (!framesMode && existingImages.some(item => item.id === asset.id)) {
+        toast.info('这张图片已经在参考区中了。');
+        requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+        return;
+      }
+      const limit = assetLimit(spec, current.parameters.mode);
+      if (existingImages.length >= limit) {
+        toast.error(`${spec.name} 在此模式下最多支持 ${limit} 张图片，请先移除部分图片后再添加。`);
+        return;
+      }
+      const estimatedBase64 = [...existingImages, asset].reduce((sum, item) => sum + Math.ceil((item.size || 0) / 3) * 4, 0);
+      if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
+        toast.error('参考图片合计体积接近 64MB 请求上限，请先移除部分图片。');
+        return;
+      }
+      const next = normalizeDraft({ ...current, assets: [...current.assets, asset] }, models);
+      updateDraft(next);
+      const imageIndex = next.assets.filter(item => !isVideoAsset(item)).length;
+      toast.success(framesMode
+        ? `已加入参考区（${imageIndex === 1 ? '首帧' : '尾帧'}）。`
+        : `已加入参考区，可在提示词中用“图片${imageIndex}”引用。`);
+      requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    } catch (error) { toast.error(errorMessage(error)); }
+  }
+  async function addHistoryImages(items: HistoryImageItem[]): Promise<{ added: number; failed: number }> {
+    if (!items.length) return { added: 0, failed: 0 };
+    const destination = activeRef.current;
+    let added = 0;
+    let failed = 0;
+    let skippedReason = '';
+    for (const item of items) {
+      const models = snapshotRef.current.config.models;
+      let current = destination === activeRef.current ? draftRef.current : readDraft(destination);
+      const spec = models.find(m => m.id === current.model) || MODELS[0];
+      if (spec.kind !== 'image' && !spec.maxReferences) {
+        current = normalizeDraft({ ...current, parameters: { ...current.parameters, mode: 'frames' } }, models);
+      }
+      const framesMode = spec.kind !== 'image' && current.parameters.mode === 'frames';
+      const existingImages = current.assets.filter(asset => !isVideoAsset(asset));
+      const limit = assetLimit(spec, current.parameters.mode);
+      if (existingImages.length >= limit) {
+        skippedReason = `当前模式最多添加 ${limit} 张图片。`;
+        break;
+      }
+      let asset: Asset;
+      try {
+        if (item.sourceRunId) {
+          // 历史生成图通过服务端引用接口确保 uploads 副本与索引完整就绪（已存在则直接复用）
+          asset = await api<Asset>(`/api/tasks/${item.sourceRunId}/reference`, { method: 'POST' });
+        } else if (item.asset) {
+          asset = item.asset;
+        } else {
+          failed++;
+          continue;
+        }
+      } catch (error) {
+        failed++;
+        toast.error(errorMessage(error));
+        continue;
+      }
+      const latestModels = snapshotRef.current.config.models;
+      let latest = destination === activeRef.current ? draftRef.current : readDraft(destination);
+      const latestSpec = latestModels.find(m => m.id === latest.model) || MODELS[0];
+      if (latestSpec.kind !== 'image' && !latestSpec.maxReferences) {
+        latest = normalizeDraft({ ...latest, parameters: { ...latest.parameters, mode: 'frames' } }, latestModels);
+      }
+      const latestFramesMode = latestSpec.kind !== 'image' && latest.parameters.mode === 'frames';
+      const latestImages = latest.assets.filter(a => !isVideoAsset(a));
+      if (!latestFramesMode && latestImages.some(a => a.id === asset.id)) {
+        continue;
+      }
+      if (latestImages.length >= assetLimit(latestSpec, latest.parameters.mode)) {
+        skippedReason = `当前模式最多添加 ${assetLimit(latestSpec, latest.parameters.mode)} 张图片。`;
+        break;
+      }
+      if (!assetFitsModel(asset, latestSpec)) {
+        failed++;
+        toast.error(`${item.name} 的尺寸或比例不符合 ${latestSpec.name} 要求。`);
+        continue;
+      }
+      const estimatedBase64 = [...latestImages, asset].reduce((sum, a) => sum + Math.ceil((a.size || 0) / 3) * 4, 0);
+      if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
+        failed++;
+        toast.error('参考图片合计体积接近 64MB 请求上限，已跳过超出部分。');
+        break;
+      }
+      const next = normalizeDraft({ ...latest, assets: [...latest.assets, asset] }, latestModels);
+      if (destination === activeRef.current) updateDraft(next);
+      else storage.set(draftKey(destination), next);
+      added++;
+      if (!framesMode && latestFramesMode && next.assets.filter(a => !isVideoAsset(a)).length >= assetLimit(latestSpec, next.parameters.mode)) break;
+    }
+    if (skippedReason && !added) toast.error(skippedReason);
+    else if (added > 0) {
+      toast.success(added > 1 ? `已添加 ${added} 张历史图片到参考区` : '已添加历史图片到参考区');
+      if (destination === activeRef.current) requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    }
+    return { added, failed };
+  }
   async function referenceVideo(run: VideoRun) {
     const destination = activeRef.current;
     try {
@@ -407,7 +526,7 @@ export function useStudio() {
   }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, uploadVideos, generate, reuse, editImage, referenceVideo, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, uploadVideos, generate, reuse, editImage, referenceImage, addHistoryImages, referenceVideo, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

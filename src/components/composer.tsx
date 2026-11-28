@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Clock3, Film, Image as ImageIcon, ImagePlus, Link2, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Video, Volume2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, Clock3, Film, History, Image as ImageIcon, ImagePlus, Link2, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Video, Volume2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -11,7 +11,9 @@ import { Separator } from '@/components/ui/separator';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { StudioSelect } from '@/components/studio-select';
+import { HistoryImagePicker } from '@/components/history-image-picker';
 import { extractClipboardImages, shouldIgnoreGlobalPaste } from '@/lib/clipboard';
+import { collectHistoryImages } from '@/lib/history-images';
 import { assetLimit, formatVideoDuration, isVideoAsset, normalizeDraft, videoAssetLimit } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
@@ -71,7 +73,13 @@ export function Composer({ studio }: { studio: Studio }) {
   uploadFilesRef.current = studio.uploadFiles;
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
+  const [historyPickerOpen, setHistoryPickerOpen] = useState(false);
   const compact = Boolean(conversation);
+  // 统计当前会话与全局可复用的历史图片数量，用于在按钮旁展示提示角标
+  const historyBadgeCount = useMemo(() => {
+    const scope = studio.activeId ? 'current' : 'global';
+    return collectHistoryImages(studio.snapshot.conversations, scope, studio.activeId).length;
+  }, [studio.snapshot.conversations, studio.activeId]);
   useEffect(() => {
     if (!textarea.current) return;
     textarea.current.style.height = 'auto';
@@ -131,8 +139,12 @@ export function Composer({ studio }: { studio: Studio }) {
         <CardHeader className={cn('flex flex-row flex-wrap items-center gap-2.5 space-y-0 px-4 pb-2 pt-4 sm:px-5', compact && 'pt-3')}>
           <StudioSelect compact id="creation-type" label="创作类型" value={imageMode ? 'image' : 'video'} onChange={value => studio.changeKind(value as 'image' | 'video')} options={[{ value: 'image', label: '图片生成' }, { value: 'video', label: '视频生成' }]} icon={imageMode ? ImageIcon : Film} className="h-8 shrink-0 px-0 text-[11px] font-medium sm:px-0" />
           <StudioSelect id="model-select" label="选择生成模型" groupLabel={imageMode ? '图片模型' : '视频模型'} value={draft.model} onChange={studio.changeModel} options={studio.snapshot.config.models.filter(m => m.kind === model.kind).map(m => ({ value: m.id, label: m.name + (m.tag === 'LEGACY' ? ' · 即将下线' : '') }))} icon={Sparkles} className="h-8 w-auto min-w-0 max-w-[min(280px,54vw)] gap-2 border-border/70 bg-secondary/60 px-2.5 text-[11px] shadow-none" />
-          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-1 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
-            <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
+          <div className="inline-flex items-center">
+            <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 rounded-r-none border-r-0 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-0.5 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
+              <TooltipContent className="max-w-64 text-xs">从本机上传 JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
+            <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="pick-history-images" aria-label="从历史会话复用参考图片" className="h-7 gap-1 rounded-l-none border-border bg-secondary/40 px-2 text-[10px] text-muted-foreground shadow-none hover:text-foreground [&_svg]:size-3" onClick={() => setHistoryPickerOpen(true)}><History />历史图片{historyBadgeCount > 0 ? <span className="tabular-nums text-muted-foreground/80">{historyBadgeCount}</span> : null}</Button></TooltipTrigger>
+              <TooltipContent className="max-w-64 text-xs">直接复用历史会话中生成或上传过的图片（默认筛选本会话，可切换全局）。</TooltipContent></Tooltip>
+          </div>
           {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />添加参考视频{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || model.maxVideoReferences}</span> : null}{!storageConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
             <TooltipContent className="max-w-72 text-xs">{storageConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${model.maxVideoReferences} 段（总时长 ≤ ${model.maxTotalVideoDuration} 秒）。上传后会先推送至${storageLabel}并返回访问链接。` : '需要先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
@@ -195,5 +207,6 @@ export function Composer({ studio }: { studio: Studio }) {
     <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行</span></div>
     <input ref={fileInput} id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden onChange={e => { if (e.target.files) studio.uploadFiles(e.target.files); e.target.value = ''; }} />
     <input ref={videoInput} id="video-input" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" multiple hidden onChange={e => { if (e.target.files) studio.uploadVideos(e.target.files); e.target.value = ''; }} />
+    <HistoryImagePicker open={historyPickerOpen} onOpenChange={setHistoryPickerOpen} studio={studio} onUploadLocal={() => fileInput.current?.click()} />
   </section>;
 }

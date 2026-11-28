@@ -443,6 +443,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const operations = new Set();
   const polling = new Set();
   const downloading = new Set();
+  const referencingImages = new Map();
   const referencingVideos = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
@@ -899,18 +900,53 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     } finally { downloading.delete(run.id); await changed(); }
   }
   async function referenceFromImage(run) {
-    assert(run.kind === 'image' && run.status === 'succeeded' && run.result?.localUrl, '图片保存到本机后才能继续编辑，请稍候或重新保存。', 409);
+    assert(run.kind === 'image' && run.status === 'succeeded' && run.result?.localUrl, '图片保存到本机后才能作为参考图使用，请稍候或重新保存。', 409);
     const id = `generated-${run.id}`;
-    const existing = db.uploads.find(a => a.id === id);
-    if (existing) return existing;
-    const bytes = await readFile(join(dataDir, 'images', run.result.filename));
-    assert(bytes.length < 30 * MB, '该图片超过参考图的 30MB 限制，请压缩后上传。');
-    const mime = detectedImage(bytes), filename = `${id}.${IMAGE_TYPES[mime]}`;
-    const asset = { id, filename, mime, size: bytes.length, ...dimensions(bytes), name: `生成图片-${run.id.slice(0, 8)}.${IMAGE_TYPES[mime]}`, url: `/media/uploads/${filename}` };
-    await writeFile(join(dataDir, 'uploads', filename), bytes, { mode: 0o600 });
-    if (!db.uploads.some(a => a.id === id)) db.uploads.push(asset);
-    await save();
-    return asset;
+    const inflight = referencingImages.get(id);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const existing = db.uploads.find(a => a.id === id);
+      if (existing?.filename) {
+        try {
+          await stat(join(dataDir, 'uploads', existing.filename));
+          return existing;
+        } catch { /* 本地引用副本缺失时，从 images 目录重新生成 */ }
+      }
+      let bytes;
+      try { bytes = await readFile(join(dataDir, 'images', run.result.filename)); }
+      catch { throw new AppError(409, '本机图片文件不存在，请先点击「重新保存」。'); }
+      assert(bytes.length < 30 * MB, '该图片超过参考图的 30MB 限制，请压缩后上传。');
+      const mime = detectedImage(bytes);
+      assert(IMAGE_TYPES[mime], '无法识别该图片格式，请重新保存后再试。', 409);
+      const filename = `${id}.${IMAGE_TYPES[mime]}`;
+      const asset = {
+        id,
+        filename,
+        mime,
+        size: bytes.length,
+        ...dimensions(bytes),
+        name: `生成图片-${run.id.slice(0, 8)}.${IMAGE_TYPES[mime]}`,
+        url: `/media/uploads/${filename}`,
+        uploadedAt: existing?.uploadedAt || new Date().toISOString(),
+      };
+      const target = join(dataDir, 'uploads', filename);
+      const temp = `${target}.part`;
+      try {
+        await writeFile(temp, bytes, { mode: 0o600 });
+        await rename(temp, target);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
+      const existingIndex = db.uploads.findIndex(a => a.id === id);
+      if (existingIndex >= 0) db.uploads[existingIndex] = asset;
+      else db.uploads.push(asset);
+      await save();
+      return asset;
+    })();
+    referencingImages.set(id, task);
+    try { return await task; }
+    finally { referencingImages.delete(id); }
   }
   async function referenceFromVideo(run) {
     assert(run.kind !== 'image' && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
@@ -1338,7 +1374,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const filename = `${id}.${IMAGE_TYPES[mime]}`;
         let name = '参考图片';
         try { name = decodeURIComponent(req.headers['x-file-name'] || name).slice(0, 200); } catch { /* use default name */ }
-        const asset = { id, filename, name, mime, size: bytes.length, ...dimensions(bytes), url: `/media/uploads/${filename}` };
+        const asset = { id, filename, name, mime, size: bytes.length, ...dimensions(bytes), url: `/media/uploads/${filename}`, uploadedAt: new Date().toISOString() };
         await writeFile(join(dataDir, 'uploads', filename), bytes, { mode: 0o600 });
         db.uploads.push(asset);
         await save();

@@ -84,7 +84,7 @@ function Workspace() {
       </header>
       {studio.conversation ? <>
         <ScrollArea ref={scrollRoot} className="min-h-0 flex-1" onScrollCapture={event => { const node = event.target as HTMLElement; nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 150; }}>
-          <section id="timeline" className="mx-auto flex w-full max-w-[930px] flex-col gap-9 px-4 py-6 sm:px-10" aria-label="当前对话">{studio.conversation.runs.map(run => run.kind === 'image' ? <ImageRunCard key={run.id} run={run} onReuse={studio.reuse} onEdit={studio.editImage} /> : <RunCard key={run.id} run={run} onReuse={studio.reuse} onRecover={run => openAction({ type: 'recover', run })} onReference={studio.referenceVideo} />)}</section>
+          <section id="timeline" className="mx-auto flex w-full max-w-[930px] flex-col gap-9 px-4 py-6 sm:px-10" aria-label="当前对话">{studio.conversation.runs.map(run => run.kind === 'image' ? <ImageRunCard key={run.id} run={run} onReuse={studio.reuse} onEdit={studio.editImage} onReference={studio.referenceImage} /> : <RunCard key={run.id} run={run} onReuse={studio.reuse} onRecover={run => openAction({ type: 'recover', run })} onReference={studio.referenceVideo} />)}</section>
         </ScrollArea>
         <div className="shrink-0 px-3 pb-4 pt-2 sm:px-8 sm:pb-5"><Composer studio={studio} /></div>
       </> : <ScrollArea className="min-h-0 flex-1">

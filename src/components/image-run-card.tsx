@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Clock3, Copy, Download, Expand, LoaderCircle, Pencil, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Check, Clock3, Copy, Download, Expand, ImagePlus, LoaderCircle, Pencil, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -12,8 +12,9 @@ import { activeStatuses, api, errorMessage } from '@/lib/studio';
 import { PromptBubble } from '@/components/prompt-bubble';
 import type { ImageRun } from '@/types';
 
-export function ImageRunCard({ run, onReuse, onEdit }: { run: ImageRun; onReuse: (run: ImageRun) => void; onEdit: (run: ImageRun) => Promise<void> }) {
+export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: ImageRun; onReuse: (run: ImageRun) => void; onEdit: (run: ImageRun) => Promise<void>; onReference: (run: ImageRun) => Promise<void> }) {
   const [editing, setEditing] = useState(false);
+  const [referencing, setReferencing] = useState(false);
   const [imageError, setImageError] = useState(false);
   const result = run.result, p = run.parameters;
   const source = result?.localUrl || result?.remoteUrl;
@@ -52,6 +53,7 @@ export function ImageRunCard({ run, onReuse, onEdit }: { run: ImageRun; onReuse:
         </Card>
         <div className="mt-3 flex flex-wrap gap-2">
           <Button asChild size="sm" className="h-8 text-[11px] shadow-none"><a href={result.localUrl ? `${result.localUrl}?download=1` : result.remoteUrl} download={Boolean(result.localUrl)} target={result.localUrl ? undefined : '_blank'} rel="noreferrer"><Download />下载图片</a></Button>
+          <Button variant="outline" size="sm" disabled={referencing || !result.localUrl} className="h-8 text-[11px]" onClick={async () => { setReferencing(true); try { await onReference(run); } finally { setReferencing(false); } }}>{referencing ? <LoaderCircle className="animate-spin" /> : <ImagePlus />}作为参考图</Button>
           <Button variant="outline" size="sm" disabled={editing || !result.localUrl} className="h-8 text-[11px]" onClick={async () => { setEditing(true); try { await onEdit(run); } finally { setEditing(false); } }}>{editing ? <LoaderCircle className="animate-spin" /> : <Pencil />}继续编辑</Button>
           <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />再次创作</Button>
           <Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button>
