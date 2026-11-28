@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, ClipboardPaste, Clock3, Film, Image as ImageIcon, ImagePlus, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Volume2, X } from 'lucide-react';
+import { ArrowUpRight, ClipboardPaste, Clock3, Film, Image as ImageIcon, ImagePlus, Link2, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Video, Volume2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -12,10 +12,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { StudioSelect } from '@/components/studio-select';
 import { extractClipboardImages, readImagesFromNavigatorClipboard, shouldIgnoreGlobalPaste } from '@/lib/clipboard';
-import { assetLimit, errorMessage } from '@/lib/studio';
+import { assetLimit, errorMessage, formatVideoDuration, isVideoAsset, normalizeDraft, videoAssetLimit } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
-import type { ImageParameters, Parameters } from '@/types';
+import type { ImageParameters, OmniTaskType, Parameters } from '@/types';
 
 const pasteShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent) ? '⌘V' : 'Ctrl+V';
 
@@ -24,15 +24,20 @@ function VideoOptions({ studio }: { studio: Studio }) {
   const { model, draft } = studio;
   if (model.kind === 'image') return null;
   const p = draft.parameters, frames = p.mode === 'frames';
+  const hasVideos = draft.assets.some(isVideoAsset);
+  const showOmniTask = Boolean(model.omniType && !frames && hasVideos);
+  const ratioLocked = (frames && model.forceAdaptiveFrames) || p.omniTaskType === 'edit' || p.omniTaskType === 'extend';
+  const durationLocked = p.omniTaskType === 'edit';
   const durations = Array.from({ length: model.maxDuration - model.minDuration + 1 }, (_, i) => ({ value: String(i + model.minDuration), label: `${i + model.minDuration} 秒` }));
   if (model.autoDuration) durations.push({ value: '-1', label: '自动时长' });
-  const update = (next: Partial<Parameters>) => studio.updateDraft(previous => ({ ...previous, parameters: { ...previous.parameters, ...next } }));
+  const update = (next: Partial<Parameters>) => studio.updateDraft(previous => normalizeDraft({ ...previous, parameters: { ...previous.parameters, ...next } }, studio.snapshot.config.models));
   return <>
-    <StudioSelect compact id="mode" label="生成模式" value={p.mode} onChange={value => studio.changeMode(value as Parameters['mode'])} options={[{ value: 'reference', label: model.maxReferences ? '多图参考' : '文生视频' }, { value: 'frames', label: model.frameImages === 1 ? '首帧' : '首尾帧' }]} className={optionClass} />
+    <StudioSelect compact id="mode" label="生成模式" value={p.mode} onChange={value => studio.changeMode(value as Parameters['mode'])} options={[{ value: 'reference', label: model.maxVideoReferences ? '多模态参考' : model.maxReferences ? '多图参考' : '文生视频' }, { value: 'frames', label: model.frameImages === 1 ? '首帧' : '首尾帧' }]} className={optionClass} />
+    {showOmniTask ? <StudioSelect compact id="omni-task-type" label="参考视频任务类型" value={p.omniTaskType || 'reference'} onChange={value => update({ omniTaskType: value as OmniTaskType })} options={[{ value: 'reference', label: '参考生视频' }, { value: 'edit', label: '视频编辑' }, { value: 'extend', label: '视频延长' }, { value: 'auto', label: '自动识别' }]} className={optionClass} /> : null}
     <Separator orientation="vertical" className="mx-1 hidden h-3 sm:block" />
-    <StudioSelect compact id="ratio" label="画面比例" value={p.ratio} onChange={ratio => update({ ratio })} disabled={frames && model.forceAdaptiveFrames} icon={RectangleHorizontal} options={['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive'].map(value => ({ value, label: value === 'adaptive' ? '自动比例' : value, disabled: value === 'adaptive' && !model.autoDuration && !frames }))} className={`${optionClass} [&>svg:first-child]:hidden min-[420px]:[&>svg:first-child]:block`} />
+    <StudioSelect compact id="ratio" label="画面比例" value={p.ratio} onChange={ratio => update({ ratio })} disabled={ratioLocked} icon={RectangleHorizontal} options={['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive'].map(value => ({ value, label: value === 'adaptive' ? '自动比例' : value, disabled: value === 'adaptive' && !model.autoDuration && !frames }))} className={`${optionClass} [&>svg:first-child]:hidden min-[420px]:[&>svg:first-child]:block`} />
     <StudioSelect compact id="resolution" label="视频分辨率" value={p.resolution} onChange={resolution => update({ resolution })} options={model.resolutions.map(value => ({ value, label: value === '4k' ? '4K' : value }))} className={optionClass} />
-    <StudioSelect compact id="duration" label="视频时长" value={String(p.duration)} onChange={value => update({ duration: Number(value) })} icon={Clock3} options={durations} className={`${optionClass} [&>svg:first-child]:hidden lg:[&>svg:first-child]:block`} />
+    <StudioSelect compact id="duration" label="视频时长" value={String(p.duration)} onChange={value => update({ duration: Number(value) })} disabled={durationLocked} icon={Clock3} options={durations} className={`${optionClass} [&>svg:first-child]:hidden lg:[&>svg:first-child]:block`} />
   </>;
 }
 function ImageOptions({ studio }: { studio: Studio }) {
@@ -46,13 +51,19 @@ function ImageOptions({ studio }: { studio: Studio }) {
   </>;
 }
 export function Composer({ studio }: { studio: Studio }) {
-  const { draft, model, conversation, submitting, uploading } = studio;
+  const { draft, model, conversation, submitting, uploading, uploadingVideos } = studio;
   const imageMode = model.kind === 'image';
   const p = draft.parameters;
   const frames = !imageMode && p.mode === 'frames';
+  const imageCount = draft.assets.filter(asset => !isVideoAsset(asset)).length;
+  const videoCount = draft.assets.filter(isVideoAsset).length;
   const limit = assetLimit(model, p.mode);
+  const videoLimit = videoAssetLimit(model, p.mode);
+  const supportsRefVideo = !imageMode && (model.maxVideoReferences || 0) > 0;
+  const tosConfigured = Boolean(studio.snapshot.config.tos?.configured);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const videoInput = useRef<HTMLInputElement>(null);
   const uploadFilesRef = useRef(studio.uploadFiles);
   uploadFilesRef.current = studio.uploadFiles;
   const dragDepth = useRef(0);
@@ -91,7 +102,34 @@ export function Composer({ studio }: { studio: Studio }) {
       toast.error(errorMessage(error));
     }
   }
-  const hint = imageMode ? draft.assets.length ? '描述要修改的内容，用“图片1”引用参考图' : '单张输出 · 最多 10 张参考图 · 支持透明 PNG' : frames ? `${model.frameImages === 1 ? '添加一张首帧图片' : '图片 1 为首帧，图片 2 为尾帧'}${model.forceAdaptiveFrames ? ' · 自动比例' : ''}` : draft.assets.length ? '用“图片1”“图片2”在提示词中引用素材' : `${model.minDuration}–${model.maxDuration} 秒 · ${model.resolutions.join(' / ')}`;
+  async function copyTosUrl(url?: string) {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success('已复制参考视频的 TOS 访问链接');
+    } catch {
+      toast.error('无法访问剪贴板，请手动复制。');
+    }
+  }
+  function triggerVideoPicker() {
+    if (!tosConfigured) {
+      studio.setSettingsOpen(true);
+      toast.info('请先在工作台设置中配置火山引擎 TOS 对象存储，才能上传参考视频。');
+      return;
+    }
+    videoInput.current?.click();
+  }
+  const hint = imageMode
+    ? draft.assets.length ? '描述要修改的内容，用“图片1”引用参考图' : '单张输出 · 最多 10 张参考图 · 支持透明 PNG'
+    : frames
+      ? `${model.frameImages === 1 ? '添加一张首帧图片' : '图片 1 为首帧，图片 2 为尾帧'}${model.forceAdaptiveFrames ? ' · 自动比例' : ''}`
+      : videoCount > 0
+        ? imageCount > 0 ? '用“视频1”“图片1”在提示词中引用素材 · 参考视频通过 TOS 链接提交' : '用“视频1”在提示词中引用参考视频 · 点击卡片链接图标可复制 TOS 地址'
+        : imageCount > 0
+          ? '用“图片1”“图片2”在提示词中引用素材'
+          : `${model.minDuration}–${model.maxDuration} 秒 · ${model.resolutions.join(' / ')}`;
+  let imageSeq = 0;
+  let videoSeq = 0;
   return <section className="mx-auto w-full max-w-[850px] shrink-0" aria-label={imageMode ? '创建图片' : '创建视频'}>
     <form id="generation-form" onSubmit={event => { event.preventDefault(); void studio.generate(); }}
       onDragEnter={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); dragDepth.current++; setDragging(true); } }}
@@ -102,19 +140,29 @@ export function Composer({ studio }: { studio: Studio }) {
         <CardHeader className={cn('flex flex-row flex-wrap items-center gap-2.5 space-y-0 px-4 pb-2 pt-4 sm:px-5', compact && 'pt-3')}>
           <StudioSelect compact id="creation-type" label="创作类型" value={imageMode ? 'image' : 'video'} onChange={value => studio.changeKind(value as 'image' | 'video')} options={[{ value: 'image', label: '图片生成' }, { value: 'video', label: '视频生成' }]} icon={imageMode ? ImageIcon : Film} className="h-8 shrink-0 px-0 text-[11px] font-medium sm:px-0" />
           <StudioSelect id="model-select" label="选择生成模型" groupLabel={imageMode ? '图片模型' : '视频模型'} value={draft.model} onChange={studio.changeModel} options={studio.snapshot.config.models.filter(m => m.kind === model.kind).map(m => ({ value: m.id, label: m.name + (m.tag === 'LEGACY' ? ' · 即将下线' : '') }))} icon={Sparkles} className="h-8 w-auto min-w-0 max-w-[min(280px,54vw)] gap-2 border-border/70 bg-secondary/60 px-2.5 text-[11px] shadow-none" />
-          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{draft.assets.length ? <span className="ml-1 text-primary">{draft.assets.length}/{limit}</span> : null}</Button></TooltipTrigger>
+          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-1 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
             <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
           <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="paste-screenshot" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => void pasteFromClipboard()}><ClipboardPaste />粘贴截图</Button></TooltipTrigger>
             <TooltipContent className="max-w-64 text-xs">读取剪贴板中的截图添加到输入框，也可直接在页面或输入框中按 {pasteShortcut}。</TooltipContent></Tooltip>
+          {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />添加参考视频{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || model.maxVideoReferences}</span> : null}{!tosConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
+            <TooltipContent className="max-w-72 text-xs">{tosConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${model.maxVideoReferences} 段（总时长 ≤ ${model.maxTotalVideoDuration} 秒）。上传后会先推送至火山引擎 TOS 并返回访问链接。` : '需要先在工作台设置中配置火山引擎 TOS 对象存储，点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
 
         </CardHeader>
         <CardContent className="px-0 pb-0">
-          {draft.assets.length ? <div className="flex gap-3 overflow-x-auto px-5 pt-3" aria-label="参考图片">{draft.assets.map((asset, i) => <div key={`${asset.id}-${i}`} className="relative w-[68px] shrink-0">
-            <img className="checkerboard h-16 w-[68px] rounded-md border border-border object-cover" src={asset.url} alt={asset.name} />
-            <Button type="button" variant="secondary" size="icon" className="absolute -right-1.5 -top-1.5 size-5 rounded-full border border-border shadow-sm [&_svg]:size-3" aria-label={`移除图片 ${i + 1}`} onClick={() => studio.updateDraft(previous => ({ ...previous, assets: previous.assets.filter((_, index) => index !== i) }))}><X /></Button>
-            <p className="pb-1 pt-1.5 text-center text-[9px] text-muted-foreground">{frames ? i === 0 ? '首帧' : '尾帧' : `图片 ${i + 1}`}</p>
-          </div>)}</div> : null}
+          {draft.assets.length ? <div className="flex gap-3 overflow-x-auto px-5 pt-3" aria-label="参考素材">{draft.assets.map((asset, i) => {
+            const isVideo = isVideoAsset(asset);
+            const label = isVideo ? `视频 ${++videoSeq}` : frames ? (++imageSeq === 1 ? '首帧' : '尾帧') : `图片 ${++imageSeq}`;
+            return <div key={`${asset.id}-${i}`} className={cn('relative shrink-0', isVideo ? 'w-[104px]' : 'w-[68px]')}>
+              {isVideo ? <div className="relative h-16 w-[104px] overflow-hidden rounded-md border border-border bg-black/80">
+                <video muted playsInline preload="metadata" src={asset.url} className="h-full w-full object-cover" />
+                {asset.duration ? <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[8px] tabular-nums text-white/90">{formatVideoDuration(asset.duration)}</span> : null}
+                {asset.remoteUrl ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="secondary" size="icon" className="absolute bottom-1 right-1 size-5 rounded bg-black/75 text-white hover:bg-black [&_svg]:size-3" aria-label={`复制 ${label} 的 TOS 访问链接`} onClick={() => void copyTosUrl(asset.remoteUrl)}><Link2 /></Button></TooltipTrigger><TooltipContent className="max-w-72 break-all text-[10px]">点击复制 TOS 访问链接：{asset.remoteUrl}</TooltipContent></Tooltip> : null}
+              </div> : <img className="checkerboard h-16 w-[68px] rounded-md border border-border object-cover" src={asset.url} alt={asset.name} />}
+              <Button type="button" variant="secondary" size="icon" className="absolute -right-1.5 -top-1.5 size-5 rounded-full border border-border shadow-sm [&_svg]:size-3" aria-label={`移除${label}`} onClick={() => studio.updateDraft(previous => normalizeDraft({ ...previous, assets: previous.assets.filter((_, index) => index !== i) }, studio.snapshot.config.models))}><X /></Button>
+              <p className="truncate pb-1 pt-1.5 text-center text-[9px] text-muted-foreground" title={asset.remoteUrl || asset.name}>{label}</p>
+            </div>;
+          })}</div> : null}
           <Label htmlFor="prompt" className="sr-only">{imageMode ? '图片提示词' : '视频提示词'}</Label>
           <Textarea id="prompt" ref={textarea} value={draft.prompt} onChange={e => studio.updateDraft(previous => ({ ...previous, prompt: e.target.value }))} rows={compact ? 2 : 3} maxLength={10000}
             placeholder={imageMode ? draft.assets.length ? '想怎样改变这张图？描述要修改的内容，以及想保留的细节…' : '描述你想看见的画面。主体、构图、光线与风格，一切由你定义…' : '描述你的视频创意。场景、角色、镜头、声音，一切由你定义…'}
@@ -150,12 +198,13 @@ export function Composer({ studio }: { studio: Studio }) {
               </Popover>
             </div>
           </div>
-          <Button id="generate-button" type="submit" disabled={submitting || uploading > 0 || !studio.online} className="h-9 w-full gap-3 rounded-lg px-4 text-xs shadow-none sm:w-auto">{submitting || uploading ? <><LoaderCircle className="animate-spin" />{uploading ? '上传图片中' : '正在提交'}</> : <>{imageMode ? '生成图片' : '生成视频'}<ArrowUpRight /></>}</Button>
+          <Button id="generate-button" type="submit" disabled={submitting || uploading > 0 || !studio.online} className="h-9 w-full gap-3 rounded-lg px-4 text-xs shadow-none sm:w-auto">{submitting || uploading ? <><LoaderCircle className="animate-spin" />{uploadingVideos > 0 ? '上传视频到 TOS 中' : uploading ? '上传图片中' : '正在提交'}</> : <>{imageMode ? '生成图片' : '生成视频'}<ArrowUpRight /></>}</Button>
         </CardFooter>
-        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95"><ImagePlus className="size-8 text-primary" /><p className="text-sm">放下图片，让灵感有迹可循</p><p className="text-xs text-muted-foreground">最多 {limit} 张图片</p></div> : null}
+        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95"><ImagePlus className="size-8 text-primary" /><p className="text-sm">{supportsRefVideo ? '放下参考图或参考视频，让灵感有迹可循' : '放下图片，让灵感有迹可循'}</p><p className="text-xs text-muted-foreground">{supportsRefVideo ? `最多 ${limit} 张图片、${model.maxVideoReferences} 段视频` : `最多 ${limit} 张图片`}</p></div> : null}
       </Card>
     </form>
     <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行</span></div>
     <input ref={fileInput} id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden onChange={e => { if (e.target.files) studio.uploadFiles(e.target.files); e.target.value = ''; }} />
+    <input ref={videoInput} id="video-input" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" multiple hidden onChange={e => { if (e.target.files) studio.uploadVideos(e.target.files); e.target.value = ''; }} />
   </section>;
 }

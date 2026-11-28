@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile, rename, mkdir, stat, unlink } from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { join, extname } from 'node:path';
@@ -8,6 +8,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { imageSize } from 'image-size';
 import { MODELS, ALL_MODELS, IMAGE_MODELS, IMAGE_SIZES, DEFAULT_MODEL, getModel } from '../public/models.js';
+import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrl, testTosConnection } from './tos.mjs';
 
 export const MODEL = DEFAULT_MODEL;
 const API_BASE = 'https://ark.cn-beijing.volces.com/api/v3';
@@ -16,7 +17,9 @@ const MB = 1024 * 1024;
 const ACTIVE = new Set(['submitting', 'queued', 'running']);
 const REMOTE_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'expired', 'cancelled']);
 const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov' };
+const OMNI_TASK_TYPES = new Set(['reference', 'edit', 'extend', 'auto']);
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
 
 class AppError extends Error {
   constructor(status, message, code = '') { super(message); this.status = status; this.code = code; }
@@ -60,6 +63,82 @@ function detectedImage(bytes) {
   if (bytes.length > 10 && /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6))) return 'image/gif';
   return null;
 }
+// 校验 MP4 / MOV 容器头部（ISO BMFF / QuickTime 常见顶层 box 标识）。
+function detectedVideo(bytes) {
+  if (bytes.length < 12) return false;
+  const boxType = bytes.toString('ascii', 4, 8);
+  return ['ftyp', 'moov', 'wide', 'mdat', 'free', 'skip', 'pnot'].includes(boxType);
+}
+function parseOptionalNumber(raw, min, max) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) return undefined;
+  return value;
+}
+function validateTosInput(input, fallback = {}) {
+  assert(input && typeof input === 'object' && !Array.isArray(input), 'TOS 配置格式不正确。');
+  const next = { ...fallback };
+  for (const field of ['accessKeyId', 'secretAccessKey', 'securityToken']) {
+    if (input[field] !== undefined) {
+      assert(typeof input[field] === 'string' && input[field].length <= 4096, `TOS ${field} 格式不正确。`);
+      const value = input[field].trim();
+      if (value) {
+        assert(!/\s/.test(value), `TOS ${field} 不能包含空白字符。`);
+        next[field] = value;
+      } else if (field === 'securityToken') {
+        delete next[field];
+      }
+    }
+  }
+  if (input.bucket !== undefined) {
+    assert(typeof input.bucket === 'string', 'TOS Bucket 必须是字符串。');
+    const bucket = input.bucket.trim();
+    assert(!bucket || /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket), 'TOS Bucket 名称需为 3–63 位小写字母、数字或短横线。');
+    next.bucket = bucket;
+  }
+  if (input.region !== undefined) {
+    assert(typeof input.region === 'string', 'TOS Region 必须是字符串。');
+    const region = input.region.trim();
+    assert(!region || /^[a-z0-9-]{2,40}$/.test(region), 'TOS Region 格式不正确（例如 cn-beijing）。');
+    next.region = region || 'cn-beijing';
+  }
+  if (input.endpoint !== undefined) {
+    assert(typeof input.endpoint === 'string', 'TOS Endpoint 必须是字符串。');
+    const endpoint = input.endpoint.trim();
+    if (endpoint) {
+      let parsed;
+      try { parsed = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`); }
+      catch { throw new AppError(400, 'TOS Endpoint 格式不正确。'); }
+      assert(['https:', 'http:'].includes(parsed.protocol) && Boolean(parsed.hostname), 'TOS Endpoint 格式不正确。');
+      next.endpoint = endpoint;
+    } else {
+      next.endpoint = defaultTosEndpoint(next.region || 'cn-beijing');
+    }
+  }
+  if (input.prefix !== undefined) {
+    assert(typeof input.prefix === 'string' && input.prefix.length <= 200, 'TOS 路径前缀长度不能超过 200 个字符。');
+    const prefix = input.prefix.trim().replace(/^\/+|\/+$/g, '');
+    assert(!prefix || !prefix.includes('..'), 'TOS 路径前缀不能包含 .. 。');
+    next.prefix = prefix || 'seedance-refs';
+  }
+  if (input.publicBaseUrl !== undefined) {
+    assert(typeof input.publicBaseUrl === 'string' && input.publicBaseUrl.length <= 500, '自定义访问域名格式不正确。');
+    const publicBaseUrl = input.publicBaseUrl.trim().replace(/\/+$/, '');
+    if (publicBaseUrl) {
+      let parsed;
+      try { parsed = new URL(publicBaseUrl); }
+      catch { throw new AppError(400, '自定义访问域名需填写完整的 https:// 地址。'); }
+      assert(['https:', 'http:'].includes(parsed.protocol), '自定义访问域名需使用 http:// 或 https:// 协议。');
+    }
+    next.publicBaseUrl = publicBaseUrl;
+  }
+  if (input.urlExpires !== undefined && input.urlExpires !== '') {
+    const expires = Number(input.urlExpires);
+    assert(Number.isInteger(expires) && expires >= 60 && expires <= 604800, '预签名链接有效期应为 60–604800 秒（最长 7 天）。');
+    next.urlExpires = expires;
+  }
+  return next;
+}
 function dimensions(bytes) {
   try { const { width, height } = imageSize(bytes); assert(width > 0 && height > 0, '图片尺寸无效。'); return { width, height }; }
   catch { throw new AppError(400, '无法读取图片尺寸，请选择有效图片。'); }
@@ -79,6 +158,7 @@ export function validateImageGeneration(input, uploads, spec = IMAGE_MODELS[0]) 
   assert(Array.isArray(ids) && ids.length <= spec.maxReferences && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${spec.maxReferences} 张参考图片。`);
   const assets = ids.map(id => uploads.find(item => item.id === id));
   assert(assets.every(Boolean), '部分参考图片不存在，请重新上传。');
+  assert(assets.every(item => item.kind !== 'video'), '图片生成不支持参考视频，请先移除参考视频。');
   validateAssetDimensions(assets, true);
   const p = input.parameters ?? {};
   assert(p && typeof p === 'object' && !Array.isArray(p), '生成参数格式不正确。');
@@ -99,30 +179,74 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
   assert(prompt.length <= 10000, '提示词过长，请控制在 10,000 字以内。');
   const ids = input.assetIds ?? [];
-  assert(Array.isArray(ids) && ids.length <= Math.max(spec.maxReferences, spec.frameImages) && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${Math.max(spec.maxReferences, spec.frameImages)} 张图片。`);
+  const maxImages = Math.max(spec.maxReferences, spec.frameImages);
+  const maxVideos = spec.maxVideoReferences ?? 0;
+  assert(Array.isArray(ids) && ids.length <= maxImages + maxVideos && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${maxImages + maxVideos} 个参考素材。`);
   const assets = ids.map(id => uploads.find(item => item.id === id));
-  assert(assets.every(Boolean), '部分参考图片不存在，请重新上传。');
-  validateAssetDimensions(assets);
-  assert(prompt || assets.length, '请输入提示词或添加参考图片。');
+  assert(assets.every(Boolean), '部分参考素材不存在，请重新上传。');
+  const imageAssets = assets.filter(asset => asset.kind !== 'video');
+  const videoAssets = assets.filter(asset => asset.kind === 'video');
+  validateAssetDimensions(imageAssets);
+  assert(prompt || assets.length, '请输入提示词或添加参考素材。');
   const p = input.parameters ?? {};
   assert(p && typeof p === 'object' && !Array.isArray(p), '生成参数格式不正确。');
   const mode = p.mode ?? 'reference';
   assert(['reference', 'frames'].includes(mode), '请选择有效的生成模式。');
-  if (mode === 'frames') assert(assets.length >= 1 && assets.length <= spec.frameImages, `此模型的首帧模式需要 1–${spec.frameImages} 张图片。`);
-  else assert(assets.length <= spec.maxReferences, spec.maxReferences ? `${spec.name} 最多支持 ${spec.maxReferences} 张参考图。` : '该模型不支持多图参考，请使用首帧或首尾帧模式。');
-  const ratio = mode === 'frames' && spec.forceAdaptiveFrames ? 'adaptive' : (p.ratio ?? '16:9');
+  if (mode === 'frames') {
+    assert(videoAssets.length === 0, '首尾帧模式不支持参考视频，请切换到多模态参考模式。');
+    assert(imageAssets.length >= 1 && imageAssets.length <= spec.frameImages, `此模型的首帧模式需要 1–${spec.frameImages} 张图片。`);
+  } else {
+    assert(imageAssets.length <= spec.maxReferences, spec.maxReferences ? `${spec.name} 最多支持 ${spec.maxReferences} 张参考图。` : '该模型不支持多图参考，请使用首帧或首尾帧模式。');
+    if (videoAssets.length > 0) {
+      assert(maxVideos > 0, `${spec.name} 不支持参考视频。`);
+      assert(videoAssets.length <= maxVideos, `${spec.name} 最多支持 ${maxVideos} 个参考视频。`);
+    }
+  }
+  const requestedOmni = p.omniTaskType ?? 'reference';
+  assert(OMNI_TASK_TYPES.has(requestedOmni), '不支持的参考任务类型。');
+  const omniTaskType = spec.omniType && mode === 'reference' && videoAssets.length > 0 ? requestedOmni : undefined;
+  if (videoAssets.length > 0) {
+    const minDur = omniTaskType === 'edit' ? 4 : (spec.minVideoDuration || 2);
+    const maxDur = spec.maxVideoDuration || 30;
+    const maxTotalDur = spec.maxTotalVideoDuration || maxDur;
+    const maxVideoBytes = (spec.maxVideoSizeMB || 200) * MB;
+    let totalDuration = 0;
+    for (const asset of videoAssets) {
+      assert(typeof asset.remoteUrl === 'string' && /^https?:\/\//i.test(asset.remoteUrl), '参考视频缺少有效的对象存储访问链接，请重新上传。');
+      assert(asset.size <= maxVideoBytes, `${spec.name} 单个参考视频不能超过 ${spec.maxVideoSizeMB || 200}MB。`);
+      if (typeof asset.duration === 'number' && Number.isFinite(asset.duration)) {
+        assert(asset.duration >= minDur && asset.duration <= maxDur, `${spec.name}${omniTaskType === 'edit' ? '视频编辑' : '参考视频'}单段时长需为 ${minDur}–${maxDur} 秒。`);
+        totalDuration += asset.duration;
+      }
+    }
+    assert(totalDuration <= maxTotalDur + 0.2, `${spec.name} 参考视频总时长不能超过 ${maxTotalDur} 秒。`);
+  }
+  const forceAdaptive = (mode === 'frames' && spec.forceAdaptiveFrames) || omniTaskType === 'edit' || omniTaskType === 'extend';
+  const ratio = forceAdaptive ? 'adaptive' : (p.ratio ?? '16:9');
   assert(['16:9', '4:3', '1:1', '3:4', '9:16', '21:9', 'adaptive'].includes(ratio), '不支持的画面比例。');
   assert(spec.autoDuration || assets.length || ratio !== 'adaptive', 'Seedance 1.0 文生视频不支持自动比例，请选择具体比例。');
   const resolution = p.resolution ?? '720p';
   assert(spec.resolutions.includes(resolution), `${spec.name} 仅支持 ${spec.resolutions.join('、')}。`);
-  const duration = p.duration ?? 5;
+  const duration = omniTaskType === 'edit' ? -1 : (p.duration ?? 5);
   assert(Number.isInteger(duration) && ((spec.autoDuration && duration === -1) || (duration >= spec.minDuration && duration <= spec.maxDuration)), `${spec.name} 视频时长应为 ${spec.minDuration}–${spec.maxDuration} 秒${spec.autoDuration ? '，或选择自动' : ''}。`);
   for (const key of ['generate_audio', 'watermark']) assert(p[key] === undefined || typeof p[key] === 'boolean', `${key} 必须是布尔值。`);
-  assert(assets.reduce((n, a) => n + Math.ceil(a.size / 3) * 4, 0) + Buffer.byteLength(prompt) + 10000 < 64 * MB, '参考图片合计过大，Base64 请求不能超过 64MB，请减少图片或压缩后上传。');
-  return { prompt, assets, parameters: { mode, ratio, resolution, duration, generate_audio: spec.audio ? (p.generate_audio ?? true) : false, watermark: p.watermark ?? false } };
+  assert(imageAssets.reduce((n, a) => n + Math.ceil(a.size / 3) * 4, 0) + Buffer.byteLength(prompt) + 10000 < 64 * MB, '参考图片合计过大，Base64 请求不能超过 64MB，请减少图片或压缩后上传。');
+  return {
+    prompt,
+    assets,
+    parameters: {
+      mode,
+      ...(omniTaskType ? { omniTaskType } : {}),
+      ratio,
+      resolution,
+      duration,
+      generate_audio: spec.audio ? (p.generate_audio ?? true) : false,
+      watermark: p.watermark ?? false,
+    },
+  };
 }
 
-export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, pollInterval = 4000, imageTimeout = 300000 } = {}) {
+export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, tos = {}, pollInterval = 4000, imageTimeout = 300000 } = {}) {
   for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
@@ -132,6 +256,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   for (const conversation of db.conversations)
     if (conversation.folderId != null && !db.folders.some(f => f.id === conversation.folderId)) delete conversation.folderId;
   let settings = await loadJSON(settingsPath, {});
+  const envTos = normalizeTosConfig(tos);
   const listeners = new Set();
   const operations = new Set();
   const polling = new Set();
@@ -144,9 +269,43 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   let settingsQueue = Promise.resolve();
   const key = () => settings.apiKey || apiKey;
   const modelId = () => settings.model || model;
+  const effectiveTos = () => {
+    const saved = settings.tos || {};
+    return normalizeTosConfig({
+      accessKeyId: saved.accessKeyId || envTos.accessKeyId,
+      secretAccessKey: saved.secretAccessKey || envTos.secretAccessKey,
+      securityToken: saved.securityToken ?? envTos.securityToken,
+      bucket: saved.bucket || envTos.bucket,
+      region: saved.region || envTos.region,
+      endpoint: saved.endpoint || (saved.region ? defaultTosEndpoint(saved.region) : envTos.endpoint),
+      prefix: saved.prefix || envTos.prefix,
+      publicBaseUrl: saved.publicBaseUrl !== undefined ? saved.publicBaseUrl : envTos.publicBaseUrl,
+      urlExpires: saved.urlExpires ?? envTos.urlExpires,
+    });
+  };
+  const tosPublicConfig = () => {
+    const current = effectiveTos();
+    const hasSaved = Boolean(settings.tos && Object.keys(settings.tos).length);
+    const hasEnv = isTosConfigured(envTos) || Boolean(envTos.accessKeyId || envTos.secretAccessKey || envTos.bucket);
+    return {
+      configured: isTosConfigured(current),
+      source: hasSaved ? 'settings' : hasEnv ? 'environment' : null,
+      hasAccessKey: Boolean(current.accessKeyId),
+      hasSecretKey: Boolean(current.secretAccessKey),
+      bucket: current.bucket,
+      region: current.region,
+      endpoint: current.endpoint,
+      prefix: current.prefix,
+      publicBaseUrl: current.publicBaseUrl,
+      urlExpires: current.urlExpires,
+    };
+  };
   const clean = value => {
     let message = String(value ?? '未知错误').slice(0, 2000);
-    for (const secret of [key(), apiKey]) if (secret) message = message.split(secret).join('[已隐藏]');
+    const currentTos = effectiveTos();
+    for (const secret of [key(), apiKey, currentTos.accessKeyId, currentTos.secretAccessKey, currentTos.securityToken, envTos.accessKeyId, envTos.secretAccessKey]) {
+      if (secret) message = message.split(secret).join('[已隐藏]');
+    }
     return message;
   };
   const configuredProfile = () => settings.modelProfile || modelProfile;
@@ -155,7 +314,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     const profile = getModel(configuredProfile()) || MODELS[0];
     return configured.startsWith('ep-') ? [...ALL_MODELS, { ...profile, id: configured, profileId: profile.id, name: `自定义接入点 · ${profile.name}`, tag: 'CUSTOM' }] : ALL_MODELS;
   };
-  const config = () => ({ hasApiKey: Boolean(key()), keySource: settings.apiKey ? 'settings' : apiKey ? 'environment' : null, model: modelId(), modelProfile: configuredProfile(), models: modelOptions(), apiBase: API_BASE });
+  const config = () => ({ hasApiKey: Boolean(key()), keySource: settings.apiKey ? 'settings' : apiKey ? 'environment' : null, model: modelId(), modelProfile: configuredProfile(), models: modelOptions(), apiBase: API_BASE, tos: tosPublicConfig() });
   const snapshot = () => ({ conversations: db.conversations, folders: db.folders, config: config() });
   function save() {
     const serialized = JSON.stringify(db);
@@ -190,16 +349,37 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (!response.ok) throw new AppError(response.status, clean(data.error?.message || data.message || `方舟请求失败（HTTP ${response.status}）。`), data.error?.code || `HTTP_${response.status}`);
     return data;
   }
+  function resolveVideoReferenceUrl(asset) {
+    const currentTos = effectiveTos();
+    // 复用意图或较晚提交时，如果当前 TOS 凭证仍匹配该对象，动态刷新预签名链接，避免旧签名过期。
+    if (asset.tos?.key && isTosConfigured(currentTos) && currentTos.bucket === asset.tos.bucket) {
+      return resolveTosAccessUrl({
+        ...currentTos,
+        region: asset.tos.region || currentTos.region,
+        endpoint: asset.tos.endpoint || currentTos.endpoint,
+        publicBaseUrl: asset.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
+      }, asset.tos.key);
+    }
+    return asset.remoteUrl;
+  }
   async function payloadFor(run) {
     const content = run.prompt ? [{ type: 'text', text: run.prompt }] : [];
-    for (const [index, asset] of run.assets.entries()) {
-      const bytes = await readFile(join(dataDir, 'uploads', asset.filename));
-      content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: run.parameters.mode === 'frames' ? (index ? 'last_frame' : 'first_frame') : 'reference_image' });
+    let imageIndex = 0;
+    for (const asset of run.assets) {
+      if (asset.kind === 'video') {
+        const videoUrl = resolveVideoReferenceUrl(asset);
+        assert(typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl), '参考视频访问链接无效，请重新上传。');
+        content.push({ type: 'video_url', video_url: { url: videoUrl }, role: 'reference_video' });
+      } else {
+        const bytes = await readFile(join(dataDir, 'uploads', asset.filename));
+        content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: run.parameters.mode === 'frames' ? (imageIndex ? 'last_frame' : 'first_frame') : 'reference_image' });
+        imageIndex++;
+      }
     }
-    const { mode, ...parameters } = run.parameters;
+    const { mode, omniTaskType, ...parameters } = run.parameters;
     const spec = getModel(run.modelProfile || run.model) || MODELS[0];
     if (!spec.audio) delete parameters.generate_audio;
-    return { model: run.model, content, ...parameters, ...(spec.omniType && mode === 'reference' && run.assets.length ? { omni_reference_task_type: 'reference' } : {}) };
+    return { model: run.model, content, ...parameters, ...(spec.omniType && mode === 'reference' && run.assets.length ? { omni_reference_task_type: omniTaskType || 'reference' } : {}) };
   }
   async function submit(run) {
     try {
@@ -460,6 +640,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           assert(Boolean(getModel(input.modelProfile)), '请选择接入点实际使用的模型。');
           updated.modelProfile = input.modelProfile;
         }
+        if (input.clearTos === true) delete updated.tos;
+        if (input.tos !== undefined) {
+          updated.tos = validateTosInput(input.tos, updated.tos || {});
+        }
         const operation = settingsQueue.catch(() => {}).then(() => atomicJSON(settingsPath, updated));
         settingsQueue = operation;
         await operation;
@@ -467,6 +651,91 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         nextPoll.clear();
         emit();
         return json(res, 200, config());
+      }
+      if (path === '/api/tos/test' && req.method === 'POST') {
+        const input = await jsonBody(req);
+        const current = effectiveTos();
+        const candidate = input.tos ? normalizeTosConfig(validateTosInput(input.tos, current)) : current;
+        assert(isTosConfigured(candidate), '请填写完整的 TOS Access Key、Secret Key、Bucket 和 Region。');
+        const result = await testTosConnection({ config: candidate, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]) });
+        return json(res, 200, result);
+      }
+      if (path === '/api/uploads/video' && req.method === 'POST') {
+        const tosConfig = effectiveTos();
+        assert(isTosConfigured(tosConfig), '请先在工作台设置中配置火山引擎 TOS 对象存储，才能上传参考视频。');
+        const mime = req.headers['content-type']?.split(';')[0];
+        assert(VIDEO_TYPES[mime], '参考视频仅支持 MP4、MOV 格式。', 415);
+        const maxVideoUpload = 200 * MB;
+        assert(!req.headers['content-length'] || Number(req.headers['content-length']) <= maxVideoUpload, '参考视频不能超过 200MB。', 413);
+        const id = randomUUID();
+        const ext = VIDEO_TYPES[mime];
+        const filename = `${id}.${ext}`;
+        const target = join(dataDir, 'uploads', filename);
+        const temp = `${target}.part`;
+        const hash = createHash('sha256');
+        let size = 0;
+        let headBytes = Buffer.alloc(0);
+        try {
+          const inspector = new Transform({
+            transform(chunk, _encoding, callback) {
+              size += chunk.length;
+              if (size > maxVideoUpload) { callback(new AppError(413, '参考视频不能超过 200MB。')); return; }
+              if (headBytes.length < 64) {
+                headBytes = Buffer.concat([headBytes, chunk.subarray(0, 64 - headBytes.length)]);
+              }
+              hash.update(chunk);
+              callback(null, chunk);
+            },
+          });
+          await pipeline(req, inspector, createWriteStream(temp, { mode: 0o600 }));
+          assert(size > 0 && detectedVideo(headBytes), '文件内容不是有效的 MP4 / MOV 视频，请检查后重试。');
+          await rename(temp, target);
+          const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+          const tosKey = `${tosConfig.prefix}/${dateFolder}/${filename}`;
+          const uploaded = await putFileToTos({
+            config: tosConfig,
+            key: tosKey,
+            filePath: target,
+            contentType: mime,
+            contentLength: size,
+            sha256: hash.digest('hex'),
+            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
+          });
+          let name = `参考视频.${ext}`;
+          try { name = decodeURIComponent(req.headers['x-file-name'] || name).slice(0, 200); } catch { /* 使用默认名称 */ }
+          const duration = parseOptionalNumber(req.headers['x-video-duration'], 0.1, 600);
+          const width = parseOptionalNumber(req.headers['x-video-width'], 1, 16384);
+          const height = parseOptionalNumber(req.headers['x-video-height'], 1, 16384);
+          const asset = {
+            id,
+            kind: 'video',
+            filename,
+            name,
+            mime,
+            size,
+            ...(duration !== undefined ? { duration: Math.round(duration * 100) / 100 } : {}),
+            ...(width !== undefined ? { width: Math.round(width) } : {}),
+            ...(height !== undefined ? { height: Math.round(height) } : {}),
+            url: `/media/uploads/${filename}`,
+            remoteUrl: uploaded.url,
+            tos: {
+              bucket: tosConfig.bucket,
+              region: tosConfig.region,
+              endpoint: tosConfig.endpoint,
+              key: uploaded.key,
+              ...(tosConfig.publicBaseUrl ? { publicBaseUrl: tosConfig.publicBaseUrl } : {}),
+            },
+            uploadedAt: new Date().toISOString(),
+          };
+          db.uploads.push(asset);
+          await save();
+          return json(res, 201, asset);
+        } catch (error) {
+          await unlink(temp).catch(() => {});
+          await unlink(target).catch(() => {});
+          if (error instanceof AppError) throw error;
+          throw new AppError(error.status || 502, clean(error.message || '上传参考视频失败。'), error.code || 'TosUploadFailed');
+        }
       }
       if (path === '/api/uploads' && req.method === 'POST') {
         const mime = req.headers['content-type']?.split(';')[0];
@@ -498,7 +767,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const now = new Date().toISOString();
         const run = { id: randomUUID(), requestId: input.requestId, kind: spec.kind, ...validated, model: selectedModel, modelProfile: spec.profileId || spec.id, modelName: spec.name, status: 'submitting', createdAt: now, updatedAt: now };
         if (!conversation) {
-          conversation = { id: randomUUID(), title: validated.prompt.slice(0, 24) || '参考图片创作', createdAt: now, updatedAt: now, runs: [] };
+          conversation = { id: randomUUID(), title: validated.prompt.slice(0, 24) || (validated.assets.some(a => a.kind === 'video') ? '参考视频创作' : '参考图片创作'), createdAt: now, updatedAt: now, runs: [] };
           db.conversations.unshift(conversation);
         }
         conversation.runs.push(run);
@@ -659,7 +928,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (!(error instanceof AppError)) console.error(clean(error.message));
     }
   });
-  server.requestTimeout = 120000;
+  server.requestTimeout = 300000;
   return {
     server,
     async close() {

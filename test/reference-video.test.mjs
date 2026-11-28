@@ -1,0 +1,281 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fixture, listen, png, request, waitForState } from './helpers.mjs';
+import { MODELS, DEFAULT_IMAGE_MODEL } from '../public/models.js';
+import { validateGeneration } from '../server/app.mjs';
+import { resolveTosAccessUrl, signTosPresignedGetUrl, signTosRequestHeaders } from '../server/tos.mjs';
+
+// 构造合法的 MP4 (ISO BMFF ftyp box) 测试字节。
+function mp4(extraBytes = 1024) {
+  const ftyp = Buffer.from([
+    0x00, 0x00, 0x00, 0x18,
+    0x66, 0x74, 0x79, 0x70, // ftyp
+    0x69, 0x73, 0x6f, 0x6d, // isom
+    0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6f, 0x6d,
+    0x6d, 0x70, 0x34, 0x31,
+  ]);
+  return Buffer.concat([ftyp, Buffer.alloc(extraBytes, 0x42)]);
+}
+
+// 本地模拟火山引擎 TOS 服务：记录 HEAD/PUT 请求并支持通过返回的访问链接 GET 下载。
+async function mockTosServer({ failStatus = 0 } = {}) {
+  const objects = new Map();
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const parsed = new URL(req.url, `http://${req.headers.host}`);
+    const pathname = parsed.pathname;
+    if (req.method === 'HEAD') {
+      requests.push({ method: 'HEAD', pathname, headers: { ...req.headers } });
+      if (failStatus) { res.writeHead(failStatus); res.end(); return; }
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      requests.push({ method: 'PUT', pathname, headers: { ...req.headers }, size: body.length, body });
+      if (failStatus) {
+        res.writeHead(failStatus, { 'Content-Type': 'application/xml' });
+        res.end('<Error><Code>AccessDenied</Code><Message>mock denied</Message></Error>');
+        return;
+      }
+      objects.set(pathname, { body, contentType: req.headers['content-type'] || 'application/octet-stream' });
+      res.writeHead(200, { ETag: `"${createHash('md5').update(body).digest('hex')}"` });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      const item = objects.get(pathname);
+      if (!item) { res.writeHead(404); res.end('NotFound'); return; }
+      res.writeHead(200, { 'Content-Type': item.contentType, 'Content-Length': item.body.length });
+      res.end(item.body);
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  const baseUrl = await listen(server);
+  return {
+    baseUrl,
+    objects,
+    requests,
+    close: () => new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }),
+  };
+}
+
+test('TOS V4 请求头签名与预签名 GET 链接符合 TOS4-HMAC-SHA256 规范', () => {
+  const fixedDate = new Date('2026-11-28T12:00:00.000Z');
+  const signed = signTosRequestHeaders({
+    method: 'PUT',
+    endpoint: 'tos-cn-beijing.volces.com',
+    region: 'cn-beijing',
+    bucket: 'demo-bucket',
+    key: 'seedance-refs/20261128/clip 1.mp4',
+    accessKeyId: 'AKLT_TEST_KEY',
+    secretAccessKey: 'SECRET_TEST_KEY',
+    contentType: 'video/mp4',
+    payloadSha256: 'abc123',
+    date: fixedDate,
+  });
+  assert.equal(signed.url, 'https://demo-bucket.tos-cn-beijing.volces.com/seedance-refs/20261128/clip%201.mp4');
+  assert.equal(signed.headers['X-Tos-Date'], '20261128T120000Z');
+  assert.equal(signed.headers['X-Tos-Content-Sha256'], 'abc123');
+  assert.match(signed.headers.Authorization, /^TOS4-HMAC-SHA256 Credential=AKLT_TEST_KEY\/20261128\/cn-beijing\/tos\/request, SignedHeaders=content-type;host;x-tos-content-sha256;x-tos-date, Signature=[0-9a-f]{64}$/);
+
+  // 独立重算签名，确保未错误附加 AWS4 前缀且签名算法无偏差。
+  const kDate = createHmac('sha256', 'SECRET_TEST_KEY').update('20261128').digest();
+  const kRegion = createHmac('sha256', kDate).update('cn-beijing').digest();
+  const kService = createHmac('sha256', kRegion).update('tos').digest();
+  const kSigning = createHmac('sha256', kService).update('request').digest();
+  const expectedSig = createHmac('sha256', kSigning).update(signed.stringToSign).digest('hex');
+  assert.equal(signed.signature, expectedSig);
+
+  const presigned = signTosPresignedGetUrl({
+    endpoint: 'tos-cn-beijing.volces.com',
+    region: 'cn-beijing',
+    bucket: 'demo-bucket',
+    key: 'seedance-refs/test.mp4',
+    accessKeyId: 'AKLT_TEST_KEY',
+    secretAccessKey: 'SECRET_TEST_KEY',
+    expires: 3600,
+    date: fixedDate,
+  });
+  const parsed = new URL(presigned);
+  assert.equal(parsed.origin, 'https://demo-bucket.tos-cn-beijing.volces.com');
+  assert.equal(parsed.searchParams.get('X-Tos-Algorithm'), 'TOS4-HMAC-SHA256');
+  assert.equal(parsed.searchParams.get('X-Tos-Credential'), 'AKLT_TEST_KEY/20261128/cn-beijing/tos/request');
+  assert.equal(parsed.searchParams.get('X-Tos-Date'), '20261128T120000Z');
+  assert.equal(parsed.searchParams.get('X-Tos-Expires'), '3600');
+  assert.equal(parsed.searchParams.get('X-Tos-SignedHeaders'), 'host');
+  assert.match(parsed.searchParams.get('X-Tos-Signature'), /^[0-9a-f]{64}$/);
+
+  const customUrl = resolveTosAccessUrl({
+    endpoint: 'tos-cn-beijing.volces.com',
+    region: 'cn-beijing',
+    bucket: 'demo-bucket',
+    accessKeyId: 'AKLT_TEST_KEY',
+    secretAccessKey: 'SECRET_TEST_KEY',
+    publicBaseUrl: 'https://cdn.example.com/media',
+  }, 'seedance-refs/test.mp4', fixedDate);
+  assert.equal(customUrl, 'https://cdn.example.com/media/seedance-refs/test.mp4');
+});
+
+test('参考视频上传至 TOS、返回访问链接并提交至方舟 video_url', async t => {
+  const tos = await mockTosServer(); t.after(() => tos.close());
+  const f = await fixture(); t.after(() => f.close());
+  const sampleVideo = mp4(2048);
+
+  // 未配置 TOS 时上传参考视频应返回明确提示。
+  const beforeConfig = await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('demo.mp4') },
+    body: sampleVideo,
+  });
+  assert.equal(beforeConfig.status, 400);
+
+  // 配置 TOS 并确认 AK/SK 绝不泄露到响应与 /api/state。
+  const saved = await request(f.base, '/api/settings', {
+    tos: {
+      accessKeyId: 'AKLT_PRIVATE_DEMO',
+      secretAccessKey: 'SK_PRIVATE_DEMO_SECRET',
+      bucket: 'video-refs',
+      region: 'cn-beijing',
+      endpoint: tos.baseUrl,
+      prefix: 'studio-clips',
+    },
+  }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.tos.configured, true);
+  assert.equal(saved.data.tos.bucket, 'video-refs');
+  assert.equal(JSON.stringify(saved.data).includes('AKLT_PRIVATE_DEMO'), false);
+  assert.equal(JSON.stringify(saved.data).includes('SK_PRIVATE_DEMO_SECRET'), false);
+  const stateRaw = await (await fetch(`${f.base}/api/state`)).text();
+  assert.equal(stateRaw.includes('SK_PRIVATE_DEMO_SECRET'), false);
+
+  // 测试 TOS 连接（HeadBucket）。
+  const tested = await request(f.base, '/api/tos/test', {});
+  assert.equal(tested.status, 200);
+  assert.equal(tested.data.ok, true);
+  assert.equal(tos.requests[0].method, 'HEAD');
+  assert.match(tos.requests[0].headers.authorization, /^TOS4-HMAC-SHA256 /);
+
+  // 非法格式或损坏内容应被拒绝。
+  const badMime = await fetch(`${f.base}/api/uploads/video`, { method: 'POST', headers: { 'Content-Type': 'video/webm' }, body: sampleVideo });
+  assert.equal(badMime.status, 415);
+  const badBytes = await fetch(`${f.base}/api/uploads/video`, { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: 'not-a-valid-mp4-video' });
+  assert.equal(badBytes.status, 400);
+
+  // 正常上传参考视频：服务端流式上传至 TOS 并返回可访问链接。
+  const uploadRes = await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'video/mp4',
+      'X-File-Name': encodeURIComponent('运镜参考.mp4'),
+      'X-Video-Duration': '6.5',
+      'X-Video-Width': '1280',
+      'X-Video-Height': '720',
+    },
+    body: sampleVideo,
+  });
+  assert.equal(uploadRes.status, 201);
+  const videoAsset = await uploadRes.json();
+  assert.equal(videoAsset.kind, 'video');
+  assert.equal(videoAsset.name, '运镜参考.mp4');
+  assert.equal(videoAsset.duration, 6.5);
+  assert.equal(videoAsset.width, 1280);
+  assert.equal(videoAsset.height, 720);
+  assert.match(videoAsset.remoteUrl, /^http:\/\/127\.0\.0\.1:\d+\/video-refs\/studio-clips\/\d{8}\/.*\.mp4\?.*X-Tos-Algorithm=TOS4-HMAC-SHA256.*X-Tos-Signature=/);
+
+  // 校验 TOS 收到的 PUT 请求与校验和，且返回的访问链接能实际读取视频内容。
+  const putReq = tos.requests.find(r => r.method === 'PUT');
+  assert.ok(putReq);
+  assert.equal(putReq.headers['content-type'], 'video/mp4');
+  assert.equal(putReq.headers['x-tos-content-sha256'], createHash('sha256').update(sampleVideo).digest('hex'));
+  assert.equal(putReq.body.equals(sampleVideo), true);
+  const fetchedFromTos = await fetch(videoAsset.remoteUrl);
+  assert.equal(fetchedFromTos.status, 200);
+  assert.equal(Buffer.from(await fetchedFromTos.arrayBuffer()).equals(sampleVideo), true);
+
+  // 同时上传一张参考图，混合参考图 + 参考视频发起 Seedance 2.5 Flash 任务。
+  const imgAsset = await (await fetch(`${f.base}/api/uploads`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: png() })).json();
+  const created = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '参考视频1的运镜和图片1的角色，生成一段电影感镜头',
+    assetIds: [imgAsset.id, videoAsset.id],
+    parameters: { mode: 'reference', omniTaskType: 'edit', ratio: '16:9', resolution: '720p', duration: 8, generate_audio: true, watermark: false },
+  });
+  assert.equal(created.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  const arkPayload = f.calls[0].body;
+  assert.equal(arkPayload.omni_reference_task_type, 'edit');
+  assert.equal(arkPayload.ratio, 'adaptive'); // 视频编辑模式自动锁定自适应比例
+  assert.equal(arkPayload.duration, -1);      // 视频编辑模式自动保持原视频时长
+  assert.equal(arkPayload.omniTaskType, undefined); // 内部字段不泄露到方舟顶层参数
+  assert.equal(arkPayload.content[0].type, 'text');
+  assert.equal(arkPayload.content[1].type, 'image_url');
+  assert.equal(arkPayload.content[1].role, 'reference_image');
+  assert.equal(arkPayload.content[2].type, 'video_url');
+  assert.equal(arkPayload.content[2].role, 'reference_video');
+  assert.match(arkPayload.content[2].video_url.url, /X-Tos-Signature=/);
+
+  // 图片生成模型应拒绝参考视频。
+  const imageReject = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    model: DEFAULT_IMAGE_MODEL,
+    prompt: '测试图片模型拒绝视频',
+    assetIds: [videoAsset.id],
+  });
+  assert.equal(imageReject.status, 400);
+
+  // 清空会话记录时，本机缓存的参考视频副本也一并清理。
+  await stat(join(f.dataDir, 'uploads', videoAsset.filename));
+  const cleared = await request(f.base, '/api/conversations', undefined, 'DELETE');
+  assert.equal(cleared.status, 200);
+  await assert.rejects(stat(join(f.dataDir, 'uploads', videoAsset.filename)), { code: 'ENOENT' });
+
+  // 移除已保存的 TOS 配置后恢复未配置状态。
+  const clearedTos = await request(f.base, '/api/settings', { clearTos: true }, 'PUT');
+  assert.equal(clearedTos.status, 200);
+  assert.equal(clearedTos.data.tos.configured, false);
+});
+
+test('validateGeneration 按模型精确校验参考视频数量、大小、时长与任务类型约束', () => {
+  const makeVideo = (id, overrides = {}) => ({
+    id,
+    kind: 'video',
+    size: 10 * 1024 * 1024,
+    duration: 5,
+    remoteUrl: `https://demo.tos-cn-beijing.volces.com/${id}.mp4`,
+    ...overrides,
+  });
+  const flash = MODELS[0];     // 2.5 Flash: 最多 5 段, 200MB, 2-30s, 总时长 30s
+  const seedance20 = MODELS[2]; // 2.0: 最多 3 段, 50MB, 2-15s, 总时长 15s
+  const legacy = MODELS[5];     // 1.0 Pro: 不支持参考视频
+
+  // 1.0 系列拒绝参考视频
+  assert.throws(() => validateGeneration({ prompt: '测试', assetIds: ['v1'] }, [makeVideo('v1')], legacy), /不支持参考视频/);
+  // 首尾帧模式拒绝参考视频
+  assert.throws(() => validateGeneration({ prompt: '测试', assetIds: ['v1'], parameters: { mode: 'frames' } }, [makeVideo('v1')], flash), /首尾帧模式不支持参考视频/);
+  // 2.0 超出 3 段或 50MB 或总时长 15s
+  const fourVideos = ['v1', 'v2', 'v3', 'v4'].map(id => makeVideo(id, { duration: 3 }));
+  assert.throws(() => validateGeneration({ prompt: '测试', assetIds: fourVideos.map(v => v.id) }, fourVideos, seedance20), /最多支持 3 个参考视频/);
+  assert.throws(() => validateGeneration({ prompt: '测试', assetIds: ['big'] }, [makeVideo('big', { size: 51 * 1024 * 1024 })], seedance20), /50MB/);
+  assert.throws(() => validateGeneration({ prompt: '测试', assetIds: ['a', 'b'] }, [makeVideo('a', { duration: 9 }), makeVideo('b', { duration: 8 })], seedance20), /总时长不能超过 15 秒/);
+  // 2.5 视频编辑要求单段 >= 4 秒，且自动锁定 ratio=adaptive、duration=-1
+  assert.throws(() => validateGeneration({ prompt: '编辑', assetIds: ['short'], parameters: { omniTaskType: 'edit' } }, [makeVideo('short', { duration: 3 })], flash), /4–30 秒/);
+  const edited = validateGeneration({ prompt: '编辑', assetIds: ['ok'], parameters: { omniTaskType: 'edit', ratio: '16:9', duration: 10 } }, [makeVideo('ok', { duration: 6 })], flash);
+  assert.equal(edited.parameters.ratio, 'adaptive');
+  assert.equal(edited.parameters.duration, -1);
+  assert.equal(edited.parameters.omniTaskType, 'edit');
+  // 2.5 视频延长锁定 ratio=adaptive，保留用户指定时长
+  const extended = validateGeneration({ prompt: '延长', assetIds: ['ok'], parameters: { omniTaskType: 'extend', ratio: '16:9', duration: 12 } }, [makeVideo('ok', { duration: 6 })], flash);
+  assert.equal(extended.parameters.ratio, 'adaptive');
+  assert.equal(extended.parameters.duration, 12);
+});

@@ -3,8 +3,24 @@ import { MODELS, IMAGE_MODELS } from '../public/models.js';
 export type VideoModel = (typeof MODELS)[number] & { profileId?: string };
 export type ImageModel = (typeof IMAGE_MODELS)[number] & { profileId?: string };
 export type Model = VideoModel | ImageModel;
-export type Asset = { id: string; filename: string; name: string; mime: string; size: number; url: string; width?: number; height?: number };
-export type Parameters = { mode: 'reference' | 'frames'; ratio: string; resolution: string; duration: number; generate_audio: boolean; watermark: boolean };
+export type AssetTosMeta = { bucket: string; region: string; endpoint: string; key: string; publicBaseUrl?: string };
+export type Asset = {
+  id: string;
+  kind?: 'image' | 'video';
+  filename: string;
+  name: string;
+  mime: string;
+  size: number;
+  url: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  remoteUrl?: string;
+  tos?: AssetTosMeta;
+  uploadedAt?: string;
+};
+export type OmniTaskType = 'reference' | 'edit' | 'extend' | 'auto';
+export type Parameters = { mode: 'reference' | 'frames'; omniTaskType?: OmniTaskType; ratio: string; resolution: string; duration: number; generate_audio: boolean; watermark: boolean };
 export type ImageParameters = { ratio: string; resolution: string; output_format: 'png' | 'jpeg'; background: 'auto' | 'transparent' | 'opaque'; watermark: boolean };
 export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; model: string };
 type RunBase<P> = {
@@ -18,5 +34,17 @@ export type ImageRun = RunBase<ImageParameters> & { kind: 'image'; result?: Resu
 export type Run = VideoRun | ImageRun;
 export type Folder = { id: string; name: string; createdAt: string; updatedAt: string };
 export type Conversation = { id: string; title: string; createdAt: string; updatedAt: string; runs: Run[]; folderId?: string | null };
-export type Config = { hasApiKey: boolean; keySource: string | null; model: string; modelProfile: string; models: Model[]; apiBase?: string };
+export type TosConfig = {
+  configured: boolean;
+  source: string | null;
+  hasAccessKey: boolean;
+  hasSecretKey: boolean;
+  bucket: string;
+  region: string;
+  endpoint: string;
+  prefix: string;
+  publicBaseUrl: string;
+  urlExpires: number;
+};
+export type Config = { hasApiKey: boolean; keySource: string | null; model: string; modelProfile: string; models: Model[]; apiBase?: string; tos?: TosConfig };
 export type Snapshot = { conversations: Conversation[]; folders: Folder[]; config: Config };

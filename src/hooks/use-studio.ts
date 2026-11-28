@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, ALL_MODELS, MODELS } from '../../public/models.js';
-import { api, assetFitsModel, assetLimit, draftKey, errorMessage, imageDefaults, normalizeDraft, readDraft, storage, validateImage } from '@/lib/studio';
+import { api, assetFitsModel, assetLimit, draftKey, errorMessage, imageDefaults, isVideoAsset, normalizeDraft, readDraft, storage, validateImage, validateVideo, videoAssetLimit } from '@/lib/studio';
 import type { Asset, Config, Draft, ImageRun, Model, Run, Snapshot } from '@/types';
 
 const initialSnapshot: Snapshot = { conversations: [], folders: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
@@ -14,6 +14,7 @@ export function useStudio() {
   const [loaded, setLoaded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [uploading, setUploading] = useState(0);
+  const [uploadingVideos, setUploadingVideos] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const snapshotRef = useRef(snapshot);
   const activeRef = useRef(activeId);
@@ -64,13 +65,27 @@ export function useStudio() {
     return () => { controller.abort(); stream.close(); };
   }, []);
 
+  function assetsFitSpec(assets: Asset[], spec: Model, mode: Draft['parameters']['mode']) {
+    const images = assets.filter(asset => !isVideoAsset(asset));
+    const videos = assets.filter(isVideoAsset);
+    if (images.length > assetLimit(spec, mode)) return `${spec.name} 在此模式下最多支持 ${assetLimit(spec, mode)} 张图片，请先移除多余图片。`;
+    if (videos.length > 0) {
+      if (spec.kind !== 'video' || !(spec.maxVideoReferences > 0)) return `${spec.name} 不支持参考视频，请先移除参考视频。`;
+      if (mode === 'frames') return '首尾帧模式不支持参考视频，请先移除参考视频。';
+      const maxVideos = videoAssetLimit(spec, mode);
+      if (videos.length > maxVideos) return `${spec.name} 最多支持 ${maxVideos} 个参考视频，请先移除多余视频。`;
+      const totalDuration = videos.reduce((sum, item) => sum + (item.duration || 0), 0);
+      if (totalDuration > (spec.maxTotalVideoDuration || 30) + 0.2) return `${spec.name} 参考视频总时长不能超过 ${spec.maxTotalVideoDuration || 30} 秒，请先移除部分视频。`;
+    }
+    if (assets.some(asset => !assetFitsModel(asset, spec))) return '部分参考素材的规格（尺寸、大小或时长）不适用于此模型，请先移除。';
+    return null;
+  }
   function changeModel(id: string) {
     const spec = snapshotRef.current.config.models.find(m => m.id === id);
     if (!spec) return;
     const current = draftRef.current;
-    const limit = assetLimit(spec, current.parameters.mode);
-    if (current.assets.length > limit) { toast.error(`${spec.name} 在此模式下最多支持 ${limit} 张图片，请先移除多余图片。`); return; }
-    if (current.assets.some(a => !assetFitsModel(a, spec))) { toast.error('部分参考图片的尺寸不适用于此模型，请先移除。'); return; }
+    const issue = assetsFitSpec(current.assets, spec, current.parameters.mode);
+    if (issue) { toast.error(issue); return; }
     updateDraft(normalizeDraft({ ...current, model: id }, snapshotRef.current.config.models));
     storage.set('selected-model', id);
     storage.set(`selected-${spec.kind}-model`, id);
@@ -84,31 +99,107 @@ export function useStudio() {
     const current = draftRef.current;
     const spec = snapshotRef.current.config.models.find(m => m.id === current.model) || MODELS[0];
     if (spec.kind === 'image') return;
-    const limit = mode === 'frames' ? spec.frameImages : spec.maxReferences;
-    if (current.assets.length > limit) { toast.error(`当前模式最多支持 ${limit} 张图片，请先移除多余图片。`); return; }
+    const issue = assetsFitSpec(current.assets, spec, mode);
+    if (issue) { toast.error(issue); return; }
     updateDraft(normalizeDraft({ ...current, parameters: { ...current.parameters, mode } }, snapshotRef.current.config.models));
   }
-  function uploadFiles(files: FileList | File[], options: { source?: 'picker' | 'drop' | 'paste' } = {}) {
+  function uploadVideos(files: FileList | File[]) {
     const selected = [...files];
     if (!selected.length) return;
-    const pasted = options.source === 'paste';
+    const currentSpec = snapshotRef.current.config.models.find(m => m.id === draftRef.current.model) || MODELS[0];
+    if (currentSpec.kind !== 'video' || !(currentSpec.maxVideoReferences > 0)) {
+      toast.error(`${currentSpec.name} 不支持参考视频，请切换到 Seedance 2.0 / 2.5 系列模型。`);
+      return;
+    }
+    if (!snapshotRef.current.config.tos?.configured) {
+      setSettingsOpen(true);
+      toast.info('请先在工作台设置中配置火山引擎 TOS 对象存储，才能上传参考视频。');
+      return;
+    }
     const destination = activeRef.current;
     setUploading(value => value + 1);
+    setUploadingVideos(value => value + 1);
     uploadQueue.current = uploadQueue.current.then(async () => {
       let added = 0;
       for (const file of selected) {
         let current = destination === activeRef.current ? draftRef.current : readDraft(destination);
         const models = snapshotRef.current.config.models;
         const spec = models.find(m => m.id === current.model) || MODELS[0];
+        if (spec.kind !== 'video' || !(spec.maxVideoReferences > 0)) {
+          toast.error(`${spec.name} 不支持参考视频。`);
+          break;
+        }
+        if (current.parameters.mode === 'frames') {
+          if (current.assets.some(asset => !isVideoAsset(asset))) {
+            toast.error('首尾帧模式不支持参考视频，请先切换到多模态参考模式。');
+            break;
+          }
+          current = normalizeDraft({ ...current, parameters: { ...current.parameters, mode: 'reference' } }, models);
+        }
+        const existingVideos = current.assets.filter(isVideoAsset);
+        const maxVideos = videoAssetLimit(spec, current.parameters.mode);
+        if (existingVideos.length >= maxVideos) {
+          toast.error(`${spec.name} 最多支持 ${maxVideos} 个参考视频。`);
+          break;
+        }
+        try {
+          const prepared = await validateVideo(file, spec, existingVideos, current.parameters.omniTaskType);
+          const headers: Record<string, string> = {
+            'Content-Type': prepared.mime,
+            'X-File-Name': encodeURIComponent(prepared.file.name),
+          };
+          if (prepared.duration !== undefined) headers['X-Video-Duration'] = String(prepared.duration);
+          if (prepared.width !== undefined) headers['X-Video-Width'] = String(prepared.width);
+          if (prepared.height !== undefined) headers['X-Video-Height'] = String(prepared.height);
+          const asset = await api<Asset>('/api/uploads/video', { method: 'POST', headers, body: prepared.file });
+          const latest = destination === activeRef.current ? draftRef.current : readDraft(destination);
+          const latestModel = snapshotRef.current.config.models.find(m => m.id === latest.model) || MODELS[0];
+          const latestMode = latest.parameters.mode === 'frames' && !latest.assets.length ? 'reference' : latest.parameters.mode;
+          const latestVideos = latest.assets.filter(isVideoAsset);
+          if (latestVideos.length >= videoAssetLimit(latestModel, latestMode) || !assetFitsModel(asset, latestModel)) {
+            toast.error('模型或参考素材已变化，这段参考视频不符合当前限制。');
+            continue;
+          }
+          const next = normalizeDraft({ ...latest, parameters: { ...latest.parameters, mode: latestMode }, assets: [...latest.assets, asset] }, snapshotRef.current.config.models);
+          if (destination === activeRef.current) updateDraft(next);
+          else storage.set(draftKey(destination), next);
+          added++;
+        } catch (error) { toast.error(errorMessage(error)); }
+      }
+      if (added > 0) toast.success(added > 1 ? `已上传 ${added} 个参考视频至火山引擎 TOS` : '参考视频已上传至火山引擎 TOS，已获取访问链接');
+    }).catch(error => { toast.error(errorMessage(error)); }).finally(() => {
+      setUploading(value => value - 1);
+      setUploadingVideos(value => value - 1);
+    });
+  }
+  function uploadFiles(files: FileList | File[], options: { source?: 'picker' | 'drop' | 'paste' } = {}) {
+    const selected = [...files];
+    if (!selected.length) return;
+    // 拖拽文件时自动分流图片与参考视频（MP4 / MOV）。
+    const videoFiles = options.source === 'drop' ? selected.filter(file => file.type === 'video/mp4' || file.type === 'video/quicktime' || /\.(mp4|mov)$/i.test(file.name)) : [];
+    const imageFiles = videoFiles.length ? selected.filter(file => !videoFiles.includes(file)) : selected;
+    if (videoFiles.length) uploadVideos(videoFiles);
+    if (!imageFiles.length) return;
+    const pasted = options.source === 'paste';
+    const destination = activeRef.current;
+    setUploading(value => value + 1);
+    uploadQueue.current = uploadQueue.current.then(async () => {
+      let added = 0;
+      for (const file of imageFiles) {
+        let current = destination === activeRef.current ? draftRef.current : readDraft(destination);
+        const models = snapshotRef.current.config.models;
+        const spec = models.find(m => m.id === current.model) || MODELS[0];
         if (spec.kind !== 'image' && !spec.maxReferences) current = normalizeDraft({ ...current, parameters: { ...current.parameters, mode: 'frames' } }, models);
         const limit = assetLimit(spec, current.parameters.mode);
-        if (current.assets.length >= limit) { toast.error(`当前模式最多添加 ${limit} 张图片。`); break; }
+        const currentImages = current.assets.filter(asset => !isVideoAsset(asset));
+        if (currentImages.length >= limit) { toast.error(`当前模式最多添加 ${limit} 张图片。`); break; }
         try {
           const prepared = await validateImage(file, spec, { pasted });
           const asset = await api<Asset>('/api/uploads', { method: 'POST', headers: { 'Content-Type': prepared.type, 'X-File-Name': encodeURIComponent(prepared.name) }, body: prepared });
           const latest = destination === activeRef.current ? draftRef.current : readDraft(destination);
           const latestModel = snapshotRef.current.config.models.find(m => m.id === latest.model) || MODELS[0];
-          if (latest.assets.length >= assetLimit(latestModel, latest.parameters.mode) || !assetFitsModel(asset, latestModel)) { toast.error('模型或参考图已变化，这张图片不符合当前限制。'); continue; }
+          const latestImages = latest.assets.filter(item => !isVideoAsset(item));
+          if (latestImages.length >= assetLimit(latestModel, latest.parameters.mode) || !assetFitsModel(asset, latestModel)) { toast.error('模型或参考图已变化，这张图片不符合当前限制。'); continue; }
           const next = normalizeDraft({ ...latest, assets: [...latest.assets, asset] }, snapshotRef.current.config.models);
           if (destination === activeRef.current) updateDraft(next);
           else storage.set(draftKey(destination), next);
@@ -185,7 +276,7 @@ export function useStudio() {
     snapshotRef.current = next;
     setSnapshot(next);
     const current = draftRef.current;
-    const fits = (model: Model) => current.assets.length <= assetLimit(model, current.parameters.mode) && current.assets.every(a => assetFitsModel(a, model));
+    const fits = (model: Model) => !assetsFitSpec(current.assets, model, current.parameters.mode);
     const selected = config.models.find(m => m.id === current.model);
     // Keep the draft usable when its custom endpoint is removed or its profile
     // changes to a model that cannot accept the existing reference images.
@@ -254,7 +345,7 @@ export function useStudio() {
   }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, generate, reuse, editImage, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, uploadFiles, uploadVideos, generate, reuse, editImage, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

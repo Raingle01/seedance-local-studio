@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
-import { activeStatuses, api, durationLabel, errorMessage, ratioLabel } from '@/lib/studio';
+import { activeStatuses, api, durationLabel, errorMessage, formatVideoDuration, isVideoAsset, omniTaskLabel, ratioLabel } from '@/lib/studio';
 import { PromptBubble } from '@/components/prompt-bubble';
 import { cn } from '@/lib/utils';
 import type { VideoRun as Run } from '@/types';
@@ -34,15 +34,41 @@ export function RunCard({ run, onReuse, onRecover }: { run: Run; onReuse: (run: 
   const success = run.status === 'succeeded' && result;
   const source = result?.localUrl || result?.remoteUrl;
   useEffect(() => { setVideoError(false); }, [source]);
+  async function copyTosUrl(url?: string) {
+    if (!url) return;
+    try { await navigator.clipboard.writeText(url); toast.success('已复制参考视频的 TOS 访问链接'); }
+    catch { toast.error('无法访问剪贴板，请手动复制。'); }
+  }
+  const hasVideos = run.assets.some(isVideoAsset);
+  const modeLabel = p.mode === 'frames'
+    ? '首尾帧'
+    : hasVideos
+      ? (p.omniTaskType ? omniTaskLabel(p.omniTaskType) : '参考视频')
+      : run.assets.length ? '多图参考' : '文生视频';
+  let imageSeq = 0;
+  let videoSeq = 0;
   const statusTitle = { submitting: '正在把想法交给 Seedance', queued: '灵感已就位，正在排队', running: '你的想象，正在逐帧成形', failed: '这次生成没有完成', expired: '任务已超时', cancelled: '任务已取消', unknown: '提交结果需要确认' }[run.status] || '正在获取任务状态';
-  const statusDescription = { submitting: '正在提交提示词和参考图片，任务创建后会自动跟进。', queued: '任务已创建。轮到你的时候，画面就会开始发生。', running: '可以继续创作，也可以先去喝杯水。完成后，视频会自动出现在这里。' }[run.status];
+  const statusDescription = { submitting: '正在提交提示词和参考素材，任务创建后会自动跟进。', queued: '任务已创建。轮到你的时候，画面就会开始发生。', running: '可以继续创作，也可以先去喝杯水。完成后，视频会自动出现在这里。' }[run.status];
   return (
     <article data-run-id={run.id} className="space-y-6">
       <div className="ml-auto flex max-w-[92%] flex-col items-end sm:max-w-[84%]">
         <p className="mb-2 text-[10px] text-muted-foreground">你 <span className="mx-1.5 opacity-50">·</span>{new Date(run.createdAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}</p>
-        {run.assets.length ? <div className="mb-2 flex flex-wrap justify-end gap-2">{run.assets.map((asset, index) => <a key={`${asset.id}-${index}`} href={asset.url} target="_blank" rel="noreferrer" aria-label={`查看图片 ${index + 1}`}><img src={asset.url} alt={`图片 ${index + 1}：${asset.name}`} className="size-[72px] rounded-lg border border-border object-cover" loading="lazy" /></a>)}</div> : null}
+        {run.assets.length ? <div className="mb-2 flex flex-wrap justify-end gap-2">{run.assets.map((asset, index) => {
+          if (isVideoAsset(asset)) {
+            const label = `视频 ${++videoSeq}`;
+            return <div key={`${asset.id}-${index}`} className="relative h-[72px] w-[112px] overflow-hidden rounded-lg border border-border bg-black/80">
+              <a href={asset.url} target="_blank" rel="noreferrer" aria-label={`查看${label}`} className="block h-full w-full">
+                <video muted playsInline preload="metadata" src={asset.url} className="h-full w-full object-cover" />
+              </a>
+              <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[9px] text-white/90">{label}{asset.duration ? ` · ${formatVideoDuration(asset.duration)}` : ''}</span>
+              {asset.remoteUrl ? <button type="button" onClick={() => void copyTosUrl(asset.remoteUrl)} title={`复制 TOS 访问链接：${asset.remoteUrl}`} aria-label={`复制${label}的 TOS 访问链接`} className="absolute right-1 top-1 flex size-5 items-center justify-center rounded bg-black/75 text-white/90 transition-colors hover:bg-black"><Link2 className="size-3" /></button> : null}
+            </div>;
+          }
+          const label = `图片 ${++imageSeq}`;
+          return <a key={`${asset.id}-${index}`} href={asset.url} target="_blank" rel="noreferrer" aria-label={`查看${label}`}><img src={asset.url} alt={`${label}：${asset.name}`} className="size-[72px] rounded-lg border border-border object-cover" loading="lazy" /></a>;
+        })}</div> : null}
         <PromptBubble text={run.prompt} placeholder="让这幅画面动起来。" />
-        <div className="mt-2 flex flex-wrap justify-end gap-1.5">{[p.mode === 'frames' ? '首尾帧' : run.assets.length ? '多图参考' : '文生视频', ratioLabel(p.ratio), p.resolution, durationLabel(p.duration), p.generate_audio ? '有声视频' : '无声视频'].map((label, i) => <Badge key={i} variant="secondary" className="rounded border border-border/50 px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">{label}</Badge>)}</div>
+        <div className="mt-2 flex flex-wrap justify-end gap-1.5">{[modeLabel, ratioLabel(p.ratio), p.resolution, durationLabel(p.duration), p.generate_audio ? '有声视频' : '无声视频'].map((label, i) => <Badge key={i} variant="secondary" className="rounded border border-border/50 px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">{label}</Badge>)}</div>
       </div>
       <div className="max-w-[670px]">
         <div className="mb-3 flex items-center gap-2.5"><Avatar className="size-6 rounded-md"><AvatarImage src="/assets/mark.svg" /><AvatarFallback className="rounded-md text-[10px]">即</AvatarFallback></Avatar><span className="text-xs">即刻</span><Badge variant="outline" className="rounded px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">{run.modelName || getModel(run.model)?.name || 'Seedance'}</Badge></div>

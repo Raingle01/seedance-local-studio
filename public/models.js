@@ -1,14 +1,24 @@
 // Source: Ark's model list, Create Video Generation Task API and Image Generation API.
 // Last checked: 2026-11-17. The server and browser share the same capability table.
 export const MODELS = [
-  { id: 'doubao-seedance-2-5-flash-261115', name: 'Seedance 2.5 Flash', tag: 'FAST', description: '快速生成，让灵感即刻成片', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 30, autoDuration: true, maxReferences: 10, frameImages: 2, audio: true, forceAdaptiveFrames: true, omniType: true },
-  { id: 'doubao-seedance-2-5-260628', name: 'Seedance 2.5', tag: '4K', description: '精细画质，长镜头与丰富细节', resolutions: ['480p', '720p', '1080p', '4k'], minDuration: 4, maxDuration: 30, autoDuration: true, maxReferences: 30, frameImages: 2, audio: true, forceAdaptiveFrames: true, omniType: true },
-  { id: 'doubao-seedance-2-0-260128', name: 'Seedance 2.0', tag: '4K', description: '多图参考，原生音画同步', resolutions: ['480p', '720p', '1080p', '4k'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
-  { id: 'doubao-seedance-2-0-fast-260128', name: 'Seedance 2.0 Fast', tag: 'FAST', description: '轻快的多模态视频创作', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
-  { id: 'doubao-seedance-2-0-mini-260615', name: 'Seedance 2.0 Mini', tag: 'MINI', description: '轻量模型，适合日常灵感尝试', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
-  { id: 'doubao-seedance-1-0-pro-250528', name: 'Seedance 1.0 Pro', tag: 'LEGACY', description: '文生视频与首尾帧 · 官方标记即将下线', resolutions: ['480p', '720p', '1080p'], minDuration: 2, maxDuration: 12, autoDuration: false, maxReferences: 0, frameImages: 2, audio: false, forceAdaptiveFrames: false, omniType: false },
-  { id: 'doubao-seedance-1-0-pro-fast-251015', name: 'Seedance 1.0 Pro Fast', tag: 'LEGACY', description: '文生视频与单首帧 · 官方标记即将下线', resolutions: ['480p', '720p', '1080p'], minDuration: 2, maxDuration: 12, autoDuration: false, maxReferences: 0, frameImages: 1, audio: false, forceAdaptiveFrames: false, omniType: false },
+  { id: 'doubao-seedance-2-5-flash-261115', name: 'Seedance 2.5 Flash', tag: 'FAST', description: '快速生成，让灵感即刻成片', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 30, autoDuration: true, maxReferences: 10, maxVideoReferences: 5, maxVideoSizeMB: 200, minVideoDuration: 2, maxVideoDuration: 30, maxTotalVideoDuration: 30, frameImages: 2, audio: true, forceAdaptiveFrames: true, omniType: true },
+  { id: 'doubao-seedance-2-5-260628', name: 'Seedance 2.5', tag: '4K', description: '精细画质，长镜头与丰富细节', resolutions: ['480p', '720p', '1080p', '4k'], minDuration: 4, maxDuration: 30, autoDuration: true, maxReferences: 30, maxVideoReferences: 10, maxVideoSizeMB: 200, minVideoDuration: 2, maxVideoDuration: 30, maxTotalVideoDuration: 30, frameImages: 2, audio: true, forceAdaptiveFrames: true, omniType: true },
+  { id: 'doubao-seedance-2-0-260128', name: 'Seedance 2.0', tag: '4K', description: '多模态参考，原生音画同步', resolutions: ['480p', '720p', '1080p', '4k'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, maxVideoReferences: 3, maxVideoSizeMB: 50, minVideoDuration: 2, maxVideoDuration: 15, maxTotalVideoDuration: 15, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
+  { id: 'doubao-seedance-2-0-fast-260128', name: 'Seedance 2.0 Fast', tag: 'FAST', description: '轻快的多模态视频创作', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, maxVideoReferences: 3, maxVideoSizeMB: 50, minVideoDuration: 2, maxVideoDuration: 15, maxTotalVideoDuration: 15, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
+  { id: 'doubao-seedance-2-0-mini-260615', name: 'Seedance 2.0 Mini', tag: 'MINI', description: '轻量模型，适合日常灵感尝试', resolutions: ['480p', '720p'], minDuration: 4, maxDuration: 15, autoDuration: true, maxReferences: 9, maxVideoReferences: 3, maxVideoSizeMB: 50, minVideoDuration: 2, maxVideoDuration: 15, maxTotalVideoDuration: 15, frameImages: 2, audio: true, forceAdaptiveFrames: false, omniType: false },
+  { id: 'doubao-seedance-1-0-pro-250528', name: 'Seedance 1.0 Pro', tag: 'LEGACY', description: '文生视频与首尾帧 · 官方标记即将下线', resolutions: ['480p', '720p', '1080p'], minDuration: 2, maxDuration: 12, autoDuration: false, maxReferences: 0, maxVideoReferences: 0, maxVideoSizeMB: 0, minVideoDuration: 0, maxVideoDuration: 0, maxTotalVideoDuration: 0, frameImages: 2, audio: false, forceAdaptiveFrames: false, omniType: false },
+  { id: 'doubao-seedance-1-0-pro-fast-251015', name: 'Seedance 1.0 Pro Fast', tag: 'LEGACY', description: '文生视频与单首帧 · 官方标记即将下线', resolutions: ['480p', '720p', '1080p'], minDuration: 2, maxDuration: 12, autoDuration: false, maxReferences: 0, maxVideoReferences: 0, maxVideoSizeMB: 0, minVideoDuration: 0, maxVideoDuration: 0, maxTotalVideoDuration: 0, frameImages: 1, audio: false, forceAdaptiveFrames: false, omniType: false },
 ].map(model => ({ ...model, kind: /** @type {'video'} */ ('video') }));
+
+// 火山引擎对象存储（TOS）常用地域列表
+export const TOS_REGIONS = [
+  { id: 'cn-beijing', label: '华北2（北京）· cn-beijing', endpoint: 'tos-cn-beijing.volces.com' },
+  { id: 'cn-shanghai', label: '华东2（上海）· cn-shanghai', endpoint: 'tos-cn-shanghai.volces.com' },
+  { id: 'cn-guangzhou', label: '华南1（广州）· cn-guangzhou', endpoint: 'tos-cn-guangzhou.volces.com' },
+  { id: 'cn-hongkong', label: '中国香港 · cn-hongkong', endpoint: 'tos-cn-hongkong.volces.com' },
+  { id: 'ap-southeast-1', label: '亚太东南（柔佛）· ap-southeast-1', endpoint: 'tos-ap-southeast-1.volces.com' },
+  { id: 'ap-southeast-3', label: '亚太东南（雅加达）· ap-southeast-3', endpoint: 'tos-ap-southeast-3.volces.com' },
+];
 export const IMAGE_MODELS = [
   { id: 'doubao-seedream-5-5-261028', name: 'Seedream 5.5', kind: /** @type {'image'} */ ('image'), tag: 'IMAGE', description: '细腻画面、多图融合与连续编辑，支持原生透明 PNG', resolutions: ['1K', '1.5K', '2K'], maxReferences: 10 },
 ];

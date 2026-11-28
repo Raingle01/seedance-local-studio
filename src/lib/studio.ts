@@ -1,11 +1,21 @@
 import { DEFAULT_MODEL, ALL_MODELS, IMAGE_SIZES } from '../../public/models.js';
 import { detectImageMime, makeImageFileName, transcodeImageToPng } from '@/lib/clipboard';
-import type { Asset, Draft, ImageParameters, Model, Parameters } from '@/types';
+import type { Asset, Draft, ImageParameters, Model, OmniTaskType, Parameters } from '@/types';
 
 export const defaults: Parameters = { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 5, generate_audio: true, watermark: false };
 export const imageDefaults: ImageParameters = { ratio: 'auto', resolution: '2K', output_format: 'png', background: 'auto', watermark: false };
+export const isVideoAsset = (asset: Partial<Pick<Asset, 'kind' | 'mime'>>) => asset.kind === 'video' || Boolean(asset.mime?.startsWith('video/'));
 export const assetLimit = (model: Model, mode: Parameters['mode']) => model.kind === 'image' ? model.maxReferences : mode === 'frames' || !model.maxReferences ? model.frameImages : model.maxReferences;
-export function assetFitsModel(asset: Pick<Asset, 'width' | 'height'>, model: Model) {
+export const videoAssetLimit = (model: Model, mode: Parameters['mode']) => model.kind === 'video' && mode === 'reference' ? (model.maxVideoReferences || 0) : 0;
+export function assetFitsModel(asset: Partial<Pick<Asset, 'kind' | 'mime' | 'width' | 'height' | 'size' | 'duration'>>, model: Model) {
+  if (isVideoAsset(asset)) {
+    if (model.kind !== 'video' || !(model.maxVideoReferences > 0)) return false;
+    if (typeof asset.size === 'number' && asset.size > (model.maxVideoSizeMB || 200) * 1024 * 1024) return false;
+    if (typeof asset.duration === 'number' && Number.isFinite(asset.duration)) {
+      if (asset.duration < (model.minVideoDuration || 2) || asset.duration > (model.maxVideoDuration || 30)) return false;
+    }
+    return true;
+  }
   const w = asset.width, h = asset.height;
   if (!w || !h) return true;
   return model.kind === 'image' ? Math.min(w, h) > 14 && w * h <= 36000000 && w / h >= 1 / 16 && w / h <= 16 : Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= .4 && w / h <= 2.5;
@@ -28,10 +38,18 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   if (imageParameters.ratio !== 'auto' && !Object.hasOwn(IMAGE_SIZES['2K'], imageParameters.ratio)) imageParameters.ratio = 'auto';
   if (imageParameters.background === 'transparent') imageParameters.output_format = 'png';
   if (spec.kind === 'image') return { ...draft, model: spec.id, parameters: p, imageParameters };
-  if (!spec.maxReferences && draft.assets.length) p.mode = 'frames';
+  const hasVideos = draft.assets.some(isVideoAsset);
+  if (!spec.maxReferences && draft.assets.some(a => !isVideoAsset(a))) p.mode = 'frames';
+  if (hasVideos && p.mode === 'frames') p.mode = 'reference';
+  if (spec.omniType && p.mode === 'reference' && hasVideos) {
+    if (!p.omniTaskType || !['reference', 'edit', 'extend', 'auto'].includes(p.omniTaskType)) p.omniTaskType = 'reference';
+  } else {
+    delete p.omniTaskType;
+  }
   if (!spec.resolutions.includes(p.resolution)) p.resolution = '720p';
   if (!((p.duration === -1 && spec.autoDuration) || (p.duration >= spec.minDuration && p.duration <= spec.maxDuration))) p.duration = 5;
-  if (p.mode === 'frames' && spec.forceAdaptiveFrames) p.ratio = 'adaptive';
+  if ((p.mode === 'frames' && spec.forceAdaptiveFrames) || p.omniTaskType === 'edit' || p.omniTaskType === 'extend') p.ratio = 'adaptive';
+  if (p.omniTaskType === 'edit') p.duration = -1;
   if (!spec.autoDuration && p.mode !== 'frames' && p.ratio === 'adaptive') p.ratio = '16:9';
   if (!spec.audio) p.generate_audio = false;
   return { ...draft, model: spec.id, parameters: p, imageParameters };
@@ -81,6 +99,63 @@ export async function validateImage(file: File, model: Model, options: { pasted?
   } finally { URL.revokeObjectURL(url); }
   return prepared;
 }
+
+function readVideoMetadata(file: File): Promise<{ duration?: number; width?: number; height?: number }> {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    const finish = (meta: { duration?: number; width?: number; height?: number }) => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      video.removeAttribute('src');
+      video.load();
+      resolve(meta);
+    };
+    const timer = window.setTimeout(() => finish({}), 8000);
+    video.onloadedmetadata = () => finish({
+      duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined,
+      width: video.videoWidth > 0 ? video.videoWidth : undefined,
+      height: video.videoHeight > 0 ? video.videoHeight : undefined,
+    });
+    video.onerror = () => finish({});
+    video.src = url;
+  });
+}
+
+// 校验本地参考视频的格式、体积和时长，并读取基础视频元数据供上传至 TOS 时记录。
+export async function validateVideo(file: File, model: Model, existingVideos: Asset[] = [], omniTaskType?: OmniTaskType): Promise<{ file: File; mime: 'video/mp4' | 'video/quicktime'; duration?: number; width?: number; height?: number }> {
+  if (model.kind !== 'video' || !(model.maxVideoReferences > 0)) {
+    throw new Error(`${model.name} 不支持参考视频。`);
+  }
+  const lower = file.name.toLowerCase();
+  const mime: 'video/mp4' | 'video/quicktime' | null =
+    file.type === 'video/mp4' || lower.endsWith('.mp4')
+      ? 'video/mp4'
+      : file.type === 'video/quicktime' || lower.endsWith('.mov')
+        ? 'video/quicktime'
+        : null;
+  if (!mime) throw new Error('参考视频仅支持 MP4 或 MOV 格式。');
+  const maxSizeMB = model.maxVideoSizeMB || 200;
+  if (file.size > maxSizeMB * 1024 * 1024) throw new Error(`${file.name} 超过 ${model.name} 单个参考视频 ${maxSizeMB}MB 的限制。`);
+  const meta = await readVideoMetadata(file);
+  if (typeof meta.duration === 'number') {
+    const minDur = omniTaskType === 'edit' ? 4 : (model.minVideoDuration || 2);
+    const maxDur = model.maxVideoDuration || 30;
+    if (meta.duration < minDur || meta.duration > maxDur) {
+      throw new Error(`${file.name}（${meta.duration.toFixed(1)} 秒）不满足 ${model.name} 单段 ${minDur}–${maxDur} 秒的时长要求。`);
+    }
+    const existingDuration = existingVideos.reduce((sum, item) => sum + (item.duration || 0), 0);
+    const maxTotal = model.maxTotalVideoDuration || maxDur;
+    if (existingDuration + meta.duration > maxTotal + 0.2) {
+      throw new Error(`${model.name} 参考视频总时长不能超过 ${maxTotal} 秒。`);
+    }
+  }
+  return { file, mime, ...meta };
+}
+export const formatVideoDuration = (seconds?: number) => typeof seconds === 'number' && Number.isFinite(seconds) ? `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s` : '';
+export const omniTaskLabel = (type?: OmniTaskType) => ({ reference: '参考生视频', edit: '视频编辑', extend: '视频延长', auto: '自动识别' }[type || 'reference']);
 export const durationLabel = (value: number) => value === -1 ? '自动时长' : `${value} 秒`;
 export const ratioLabel = (value: string) => value === 'adaptive' ? '自动比例' : value;
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : '操作未完成，请重试。';

@@ -26,6 +26,17 @@ const app = await createApp({
   apiKey: process.env.ARK_API_KEY || '',
   model: process.env.ARK_MODEL,
   modelProfile: process.env.ARK_MODEL_PROFILE,
+  tos: {
+    accessKeyId: process.env.TOS_ACCESS_KEY || '',
+    secretAccessKey: process.env.TOS_SECRET_KEY || '',
+    securityToken: process.env.TOS_SECURITY_TOKEN || '',
+    bucket: process.env.TOS_BUCKET || '',
+    region: process.env.TOS_REGION || '',
+    endpoint: process.env.TOS_ENDPOINT || '',
+    prefix: process.env.TOS_PREFIX || '',
+    publicBaseUrl: process.env.TOS_PUBLIC_BASE_URL || '',
+    urlExpires: process.env.TOS_URL_EXPIRES,
+  },
 });
 app.server.on('error', error => {
   console.error(error.code === 'EADDRINUSE' ? `端口 ${port} 已被占用。请关闭已运行的实例，或设置 PORT。` : error.message);
