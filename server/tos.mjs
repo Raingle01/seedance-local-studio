@@ -1,16 +1,83 @@
 import { createHmac, createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, createReadStream } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 
-// 火山引擎对象存储（TOS）V4 签名与基础对象接口实现。
+// 火山引擎对象存储（TOS）V4 签名、直连上传及 ve CLI 统一登录上传实现。
 // 参考：https://docs.volcengine.com/docs/torch-object-storage/overview-1?lang=zh
 
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const ALGORITHM = 'TOS4-HMAC-SHA256';
 const DEFAULT_REGION = 'cn-beijing';
 const DEFAULT_PREFIX = 'seedance-refs';
-const DEFAULT_EXPIRES = 86400; // 默认预签名有效期 24 小时
+const DEFAULT_EXPIRES = 86400; // AK/SK 模式默认预签名有效期 24 小时
+const VE_MAX_EXPIRES = 3600;   // ve login 临时会话下预签名默认最长 1 小时，提交任务时会自动刷新
 const MAX_EXPIRES = 604800;    // TOS V4 预签名最长 7 天
+
+export function resolveVeBinary(customBin = '') {
+  if (customBin) return customBin;
+  const sibling = join(dirname(process.execPath), process.platform === 'win32' ? 've.cmd' : 've');
+  if (existsSync(sibling)) return sibling;
+  return 've';
+}
+
+function runVeTosCli(args, { region, endpoint, veProfile = '', signal, timeoutMs = 300000, veBin = '' }) {
+  return new Promise((resolve, reject) => {
+    const bin = resolveVeBinary(veBin);
+    const fullArgs = [
+      've-tos-cli',
+      ...args,
+      '--auth-mode', 'unified',
+      '--region', region,
+      '--endpoint', endpoint,
+      ...(veProfile ? ['-P', veProfile] : []),
+      '-o', 'json',
+    ];
+    const child = execFile(
+      bin,
+      fullArgs,
+      {
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        signal,
+        env: {
+          ...process.env,
+          VE_CALLER_TYPE: 'ai_agent',
+          VE_CALLER_NAME: 'antigravity',
+          VE_SKILL_NAME: 'volcengine-cli',
+          NO_COLOR: '1',
+        },
+      },
+      (error, stdout, stderr) => {
+        const raw = `${stdout || ''}`.trim();
+        let parsed = null;
+        if (raw) {
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart >= 0) {
+            try { parsed = JSON.parse(raw.slice(jsonStart)); } catch { /* 按非 JSON 错误兜底 */ }
+          }
+        }
+        if (!error && parsed?.success) {
+          resolve(parsed);
+          return;
+        }
+        const detail = parsed?.error?.message || `${stderr || raw || error?.message || 've-tos-cli 执行失败'}`.trim();
+        const expired = /refresh session token|re-authenticate|not logged in|session.*expired|credentials not configured/i.test(detail);
+        const message = expired
+          ? '火山引擎 CLI 登录态已失效，请在终端执行 ve login 或在对话中让我重新发起控制台登录。'
+          : detail.includes('ENOENT')
+            ? '未找到 ve CLI，请先安装 @volcengine/cli 并完成登录，或改用 AK/SK 模式。'
+            : `火山引擎 CLI (ve-tos-cli) 调用失败：${detail}`;
+        const wrapped = new Error(message);
+        wrapped.status = expired ? 401 : 502;
+        wrapped.code = expired ? 'VeSessionExpired' : (parsed?.error?.code || 'VeTosCliFailed');
+        reject(wrapped);
+      },
+    );
+    child.on('error', () => { /* 由 execFile 回调统一处理 */ });
+  });
+}
 
 export function defaultTosEndpoint(region = DEFAULT_REGION) {
   const normalized = String(region || DEFAULT_REGION).trim() || DEFAULT_REGION;
@@ -40,8 +107,10 @@ function formatTosDate(date = new Date()) {
   return date.toISOString().replace(/[:-]|\.\d{3}/g, '');
 }
 
-// 规范化 TOS 配置并推导默认 Endpoint；支持本地测试使用 http://127.0.0.1:PORT 路径风格地址。
+// 规范化 TOS 配置并推导默认 Endpoint；支持 aksk 直连和 ve CLI 统一登录两种模式。
 export function normalizeTosConfig(raw = {}) {
+  const authMode = raw.authMode === 've' ? 've' : 'aksk';
+  const veProfile = typeof raw.veProfile === 'string' ? raw.veProfile.trim() : '';
   const accessKeyId = typeof raw.accessKeyId === 'string' ? raw.accessKeyId.trim() : '';
   const secretAccessKey = typeof raw.secretAccessKey === 'string' ? raw.secretAccessKey.trim() : '';
   const securityToken = typeof raw.securityToken === 'string' ? raw.securityToken.trim() : '';
@@ -52,11 +121,13 @@ export function normalizeTosConfig(raw = {}) {
   const publicBaseUrl = typeof raw.publicBaseUrl === 'string' ? raw.publicBaseUrl.trim().replace(/\/+$/, '') : '';
   const parsedExpires = Number(raw.urlExpires);
   const urlExpires = Number.isInteger(parsedExpires) && parsedExpires >= 60 && parsedExpires <= MAX_EXPIRES ? parsedExpires : DEFAULT_EXPIRES;
-  return { accessKeyId, secretAccessKey, securityToken, bucket, region, endpoint: endpointInput, prefix: prefix || DEFAULT_PREFIX, publicBaseUrl, urlExpires };
+  return { authMode, veProfile, accessKeyId, secretAccessKey, securityToken, bucket, region, endpoint: endpointInput, prefix: prefix || DEFAULT_PREFIX, publicBaseUrl, urlExpires };
 }
 
 export function isTosConfigured(config) {
-  return Boolean(config?.accessKeyId && config?.secretAccessKey && config?.bucket && config?.region && config?.endpoint);
+  if (!config?.bucket || !config?.region || !config?.endpoint) return false;
+  if (config.authMode === 've') return true;
+  return Boolean(config.accessKeyId && config.secretAccessKey);
 }
 
 // 根据 Endpoint 与 Bucket 计算目标请求的协议、Host 和规范路径。
@@ -234,6 +305,27 @@ export function resolveTosAccessUrl(config, key, date = new Date()) {
   });
 }
 
+// 异步解析最终访问链接：支持 aksk 同步签名和 ve 统一登录实时预签名。
+export async function resolveTosAccessUrlAsync(config, key, { signal, veBin = '' } = {}) {
+  const normalized = normalizeTosConfig(config);
+  if (normalized.publicBaseUrl) {
+    return `${normalized.publicBaseUrl}${encodeObjectPath(key)}`;
+  }
+  if (normalized.authMode === 've') {
+    const expires = Math.max(60, Math.min(VE_MAX_EXPIRES, normalized.urlExpires));
+    const result = await runVeTosCli(
+      ['presign', `tos://${normalized.bucket}/${key.replace(/^\/+/, '')}`, '--method', 'GET', '--expires', String(expires)],
+      { region: normalized.region, endpoint: normalized.endpoint, veProfile: normalized.veProfile, signal, timeoutMs: 30000, veBin },
+    );
+    const url = result?.data?.url;
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+      throw new Error('ve-tos-cli 未返回有效的预签名访问链接。');
+    }
+    return url;
+  }
+  return resolveTosAccessUrl(normalized, key);
+}
+
 function parseTosErrorMessage(status, rawText) {
   const codeMatch = rawText.match(/<Code>([^<]+)<\/Code>/);
   const messageMatch = rawText.match(/<Message>([^<]+)<\/Message>/);
@@ -247,9 +339,22 @@ function parseTosErrorMessage(status, rawText) {
   return `TOS 请求失败（HTTP ${status}）`;
 }
 
-// 流式上传本地视频文件到火山引擎 TOS，并返回可访问链接。
-export async function putFileToTos({ config, key, filePath, contentType, contentLength, sha256, signal }) {
+// 上传本地视频文件到火山引擎 TOS，并返回可访问链接。
+export async function putFileToTos({ config, key, filePath, contentType, contentLength, sha256, signal, veBin = '' }) {
   const normalized = normalizeTosConfig(config);
+  if (normalized.authMode === 've') {
+    const cleanKey = key.replace(/^\/+/, '');
+    const cpResult = await runVeTosCli(
+      ['cp', filePath, `tos://${normalized.bucket}/${cleanKey}`, '--content-type', contentType],
+      { region: normalized.region, endpoint: normalized.endpoint, veProfile: normalized.veProfile, signal, timeoutMs: 300000, veBin },
+    );
+    const url = await resolveTosAccessUrlAsync(normalized, cleanKey, { signal, veBin });
+    return {
+      key: cleanKey,
+      etag: cpResult?.data?.etag || '',
+      url,
+    };
+  }
   const signed = signTosRequestHeaders({
     method: 'PUT',
     endpoint: normalized.endpoint,
@@ -288,9 +393,16 @@ export async function putFileToTos({ config, key, filePath, contentType, content
   }
 }
 
-// 使用 HeadBucket 验证 TOS Access Key、Secret Key、Region、Endpoint 与 Bucket 是否有效。
-export async function testTosConnection({ config, signal }) {
+// 验证 TOS 配置与 Bucket 连通性（支持 ve 统一登录和 AK/SK 两种方式）。
+export async function testTosConnection({ config, signal, veBin = '' }) {
   const normalized = normalizeTosConfig(config);
+  if (normalized.authMode === 've') {
+    await runVeTosCli(
+      ['stat', `tos://${normalized.bucket}`],
+      { region: normalized.region, endpoint: normalized.endpoint, veProfile: normalized.veProfile, signal, timeoutMs: 20000, veBin },
+    );
+    return { ok: true, authMode: 've', bucket: normalized.bucket, region: normalized.region, endpoint: normalized.endpoint };
+  }
   const signed = signTosRequestHeaders({
     method: 'HEAD',
     endpoint: normalized.endpoint,
@@ -314,5 +426,5 @@ export async function testTosConnection({ config, signal }) {
     error.code = `TOS_HTTP_${response.status}`;
     throw error;
   }
-  return { ok: true, bucket: normalized.bucket, region: normalized.region, endpoint: normalized.endpoint };
+  return { ok: true, authMode: 'aksk', bucket: normalized.bucket, region: normalized.region, endpoint: normalized.endpoint };
 }

@@ -8,7 +8,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { imageSize } from 'image-size';
 import { MODELS, ALL_MODELS, IMAGE_MODELS, IMAGE_SIZES, DEFAULT_MODEL, getModel } from '../public/models.js';
-import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrl, testTosConnection } from './tos.mjs';
+import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrlAsync, testTosConnection } from './tos.mjs';
 
 export const MODEL = DEFAULT_MODEL;
 const API_BASE = 'https://ark.cn-beijing.volces.com/api/v3';
@@ -78,6 +78,17 @@ function parseOptionalNumber(raw, min, max) {
 function validateTosInput(input, fallback = {}) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'TOS 配置格式不正确。');
   const next = { ...fallback };
+  if (input.authMode !== undefined) {
+    assert(['aksk', 've'].includes(input.authMode), 'TOS 鉴权模式仅支持 ve（火山引擎 CLI 登录）或 aksk。');
+    next.authMode = input.authMode;
+  }
+  if (input.veProfile !== undefined) {
+    assert(typeof input.veProfile === 'string' && input.veProfile.length <= 64, 've Profile 名称过长。');
+    const profile = input.veProfile.trim();
+    assert(!profile || /^[a-zA-Z0-9._-]+$/.test(profile), 've Profile 名称格式不正确。');
+    if (profile) next.veProfile = profile;
+    else delete next.veProfile;
+  }
   for (const field of ['accessKeyId', 'secretAccessKey', 'securityToken']) {
     if (input[field] !== undefined) {
       assert(typeof input[field] === 'string' && input[field].length <= 4096, `TOS ${field} 格式不正确。`);
@@ -246,7 +257,7 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   };
 }
 
-export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, tos = {}, pollInterval = 4000, imageTimeout = 300000 } = {}) {
+export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, tos = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000 } = {}) {
   for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
@@ -272,6 +283,8 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const effectiveTos = () => {
     const saved = settings.tos || {};
     return normalizeTosConfig({
+      authMode: saved.authMode || envTos.authMode,
+      veProfile: saved.veProfile !== undefined ? saved.veProfile : envTos.veProfile,
       accessKeyId: saved.accessKeyId || envTos.accessKeyId,
       secretAccessKey: saved.secretAccessKey || envTos.secretAccessKey,
       securityToken: saved.securityToken ?? envTos.securityToken,
@@ -289,6 +302,8 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     const hasEnv = isTosConfigured(envTos) || Boolean(envTos.accessKeyId || envTos.secretAccessKey || envTos.bucket);
     return {
       configured: isTosConfigured(current),
+      authMode: current.authMode,
+      veProfile: current.veProfile,
       source: hasSaved ? 'settings' : hasEnv ? 'environment' : null,
       hasAccessKey: Boolean(current.accessKeyId),
       hasSecretKey: Boolean(current.secretAccessKey),
@@ -349,16 +364,16 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (!response.ok) throw new AppError(response.status, clean(data.error?.message || data.message || `方舟请求失败（HTTP ${response.status}）。`), data.error?.code || `HTTP_${response.status}`);
     return data;
   }
-  function resolveVideoReferenceUrl(asset) {
+  async function resolveVideoReferenceUrl(asset) {
     const currentTos = effectiveTos();
-    // 复用意图或较晚提交时，如果当前 TOS 凭证仍匹配该对象，动态刷新预签名链接，避免旧签名过期。
+    // 复用意图或较晚提交时，如果当前 TOS 配置仍匹配该对象，动态刷新预签名链接，避免旧签名或 STS 会话过期。
     if (asset.tos?.key && isTosConfigured(currentTos) && currentTos.bucket === asset.tos.bucket) {
-      return resolveTosAccessUrl({
+      return await resolveTosAccessUrlAsync({
         ...currentTos,
         region: asset.tos.region || currentTos.region,
         endpoint: asset.tos.endpoint || currentTos.endpoint,
         publicBaseUrl: asset.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
-      }, asset.tos.key);
+      }, asset.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
     }
     return asset.remoteUrl;
   }
@@ -367,7 +382,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     let imageIndex = 0;
     for (const asset of run.assets) {
       if (asset.kind === 'video') {
-        const videoUrl = resolveVideoReferenceUrl(asset);
+        const videoUrl = await resolveVideoReferenceUrl(asset);
         assert(typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl), '参考视频访问链接无效，请重新上传。');
         content.push({ type: 'video_url', video_url: { url: videoUrl }, role: 'reference_video' });
       } else {
@@ -656,8 +671,8 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const input = await jsonBody(req);
         const current = effectiveTos();
         const candidate = input.tos ? normalizeTosConfig(validateTosInput(input.tos, current)) : current;
-        assert(isTosConfigured(candidate), '请填写完整的 TOS Access Key、Secret Key、Bucket 和 Region。');
-        const result = await testTosConnection({ config: candidate, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]) });
+        assert(isTosConfigured(candidate), candidate.authMode === 've' ? '请填写 TOS Bucket、Region 和 Endpoint。' : '请填写完整的 TOS Access Key、Secret Key、Bucket 和 Region。');
+        const result = await testTosConnection({ config: candidate, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]), veBin });
         return json(res, 200, result);
       }
       if (path === '/api/uploads/video' && req.method === 'POST') {
@@ -700,6 +715,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             contentLength: size,
             sha256: hash.digest('hex'),
             signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
+            veBin,
           });
           let name = `参考视频.${ext}`;
           try { name = decodeURIComponent(req.headers['x-file-name'] || name).slice(0, 200); } catch { /* 使用默认名称 */ }

@@ -27,6 +27,8 @@ const app = await createApp({
   model: process.env.ARK_MODEL,
   modelProfile: process.env.ARK_MODEL_PROFILE,
   tos: {
+    authMode: process.env.TOS_AUTH_MODE || '',
+    veProfile: process.env.TOS_VE_PROFILE || '',
     accessKeyId: process.env.TOS_ACCESS_KEY || '',
     secretAccessKey: process.env.TOS_SECRET_KEY || '',
     securityToken: process.env.TOS_SECURITY_TOKEN || '',

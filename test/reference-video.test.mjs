@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixture, listen, png, request, waitForState } from './helpers.mjs';
 import { MODELS, DEFAULT_IMAGE_MODEL } from '../public/models.js';
@@ -278,4 +279,75 @@ test('validateGeneration 按模型精确校验参考视频数量、大小、时�
   const extended = validateGeneration({ prompt: '延长', assetIds: ['ok'], parameters: { omniTaskType: 'extend', ratio: '16:9', duration: 12 } }, [makeVideo('ok', { duration: 6 })], flash);
   assert.equal(extended.parameters.ratio, 'adaptive');
   assert.equal(extended.parameters.duration, 12);
+});
+
+test('ve 统一登录模式免填 AK/SK：支持测试连接、上传参考视频并动态刷新预签名链接', async t => {
+  const binDir = await mkdtemp(join(tmpdir(), 'seedance-mock-ve-'));
+  t.after(() => rm(binDir, { recursive: true, force: true }));
+  const logFile = join(binDir, 'calls.jsonl');
+  const mockVePath = join(binDir, 've');
+  const script = `#!${process.execPath}
+const { appendFileSync, readFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+const sub = args[1];
+if (args[0] !== 've-tos-cli' || !args.includes('--auth-mode') || !args.includes('unified')) {
+  console.log(JSON.stringify({ success: false, error: { code: 'BadArgs', message: 'unexpected args' } }));
+  process.exit(1);
+}
+if (sub === 'stat') {
+  console.log(JSON.stringify({ success: true, data: { bucket: 'demo-bucket', region: 'cn-beijing' } }));
+} else if (sub === 'cp') {
+  const bytes = readFileSync(args[2]);
+  console.log(JSON.stringify({ success: true, data: { etag: 'mock-etag', size: bytes.length, dest: args[3] } }));
+} else if (sub === 'presign') {
+  const key = args[2].replace(/^tos:\\/\\/[^/]+\\//, '');
+  console.log(JSON.stringify({ success: true, data: { method: 'GET', expires: 3600, url: 'https://demo-bucket.tos-cn-beijing.volces.com/' + key + '?X-Tos-Algorithm=TOS4-HMAC-SHA256&X-Tos-Signature=mock' } }));
+}
+`;
+  await writeFile(mockVePath, script, 'utf8');
+  await chmod(mockVePath, 0o755);
+
+  const f = await fixture({ veBin: mockVePath }); t.after(() => f.close());
+  const saved = await request(f.base, '/api/settings', {
+    tos: {
+      authMode: 've',
+      bucket: 'demo-bucket',
+      region: 'cn-beijing',
+      endpoint: 'tos-cn-beijing.volces.com',
+      prefix: 'seedance-refs',
+    },
+  }, 'PUT');
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.tos.configured, true);
+  assert.equal(saved.data.tos.authMode, 've');
+  assert.equal(saved.data.tos.hasAccessKey, false);
+
+  const tested = await request(f.base, '/api/tos/test', {});
+  assert.equal(tested.status, 200);
+  assert.equal(tested.data.ok, true);
+  assert.equal(tested.data.authMode, 've');
+
+  const uploaded = await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('clip.mp4'), 'X-Video-Duration': '5' },
+    body: mp4(512),
+  });
+  assert.equal(uploaded.status, 201);
+  const asset = await uploaded.json();
+  assert.match(asset.remoteUrl, /^https:\/\/demo-bucket\.tos-cn-beijing\.volces\.com\/seedance-refs\/\d{8}\/.*\.mp4\?X-Tos-Algorithm=TOS4-HMAC-SHA256/);
+
+  const gen = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '参考视频1的动作',
+    assetIds: [asset.id],
+  });
+  assert.equal(gen.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
+  assert.equal(f.calls[0].body.content[1].type, 'video_url');
+  assert.equal(f.calls[0].body.content[1].role, 'reference_video');
+  assert.match(f.calls[0].body.content[1].video_url.url, /^https:\/\/demo-bucket\.tos-cn-beijing\.volces\.com\//);
+
+  const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(calls.map(c => c[1]), ['stat', 'cp', 'presign', 'presign']);
 });

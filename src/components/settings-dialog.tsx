@@ -19,6 +19,7 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
   const [selection, setSelection] = useState(config.model);
   const [endpoint, setEndpoint] = useState('');
   const [profile, setProfile] = useState(config.modelProfile || DEFAULT_MODEL);
+  const [tosAuthMode, setTosAuthMode] = useState<'ve' | 'aksk'>(config.tos?.authMode || 've');
   const [tosAccessKey, setTosAccessKey] = useState('');
   const [tosSecretKey, setTosSecretKey] = useState('');
   const [tosBucket, setTosBucket] = useState('');
@@ -35,6 +36,7 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
       setSelection(config.model.startsWith('ep-') ? 'custom' : config.model);
       setEndpoint(config.model.startsWith('ep-') ? config.model : '');
       setProfile(config.modelProfile || DEFAULT_MODEL);
+      setTosAuthMode(config.tos?.authMode || (config.tos?.hasAccessKey ? 'aksk' : 've'));
       setTosBucket(config.tos?.bucket || '');
       setTosRegion(config.tos?.region || 'cn-beijing');
       setTosEndpoint(config.tos?.endpoint || 'tos-cn-beijing.volces.com');
@@ -57,6 +59,7 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
   function buildTosPayload() {
     const hasAnyInput = Boolean(
       tosAccessKey.trim() || tosSecretKey.trim() || tosBucket.trim() || tosPublicBaseUrl.trim()
+      || tosAuthMode !== (config.tos?.authMode || 'aksk')
       || tosRegion !== (config.tos?.region || 'cn-beijing')
       || tosEndpoint.trim() !== (config.tos?.endpoint || 'tos-cn-beijing.volces.com')
       || tosPrefix.trim() !== (config.tos?.prefix || 'seedance-refs')
@@ -64,8 +67,9 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
     );
     if (!hasAnyInput) return undefined;
     return {
-      ...(tosAccessKey.trim() ? { accessKeyId: tosAccessKey.trim() } : {}),
-      ...(tosSecretKey.trim() ? { secretAccessKey: tosSecretKey.trim() } : {}),
+      authMode: tosAuthMode,
+      ...(tosAuthMode === 'aksk' && tosAccessKey.trim() ? { accessKeyId: tosAccessKey.trim() } : {}),
+      ...(tosAuthMode === 'aksk' && tosSecretKey.trim() ? { secretAccessKey: tosSecretKey.trim() } : {}),
       bucket: tosBucket.trim(),
       region: tosRegion.trim() || 'cn-beijing',
       endpoint: tosEndpoint.trim(),
@@ -99,8 +103,9 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
         method: 'POST',
         body: {
           tos: {
-            ...(tosAccessKey.trim() ? { accessKeyId: tosAccessKey.trim() } : {}),
-            ...(tosSecretKey.trim() ? { secretAccessKey: tosSecretKey.trim() } : {}),
+            authMode: tosAuthMode,
+            ...(tosAuthMode === 'aksk' && tosAccessKey.trim() ? { accessKeyId: tosAccessKey.trim() } : {}),
+            ...(tosAuthMode === 'aksk' && tosSecretKey.trim() ? { secretAccessKey: tosSecretKey.trim() } : {}),
             bucket: tosBucket.trim(),
             region: tosRegion.trim() || 'cn-beijing',
             endpoint: tosEndpoint.trim(),
@@ -147,10 +152,17 @@ export function SettingsDialog({ open, onOpenChange, config, onSave }: { open: b
           </div>
           <Button asChild variant="link" className="h-auto p-0 text-[10px] text-muted-foreground"><a href="https://docs.volcengine.com/docs/torch-object-storage/overview-1?lang=zh" target="_blank" rel="noreferrer">TOS 文档<ExternalLink className="!size-3" /></a></Button>
         </div>
-        <p className="text-[10px] leading-5 text-muted-foreground">上传参考视频时会先推送至你的 TOS 存储桶并生成访问链接供方舟读取。AK / SK 仅保存在本机服务端。</p>
+        <p className="text-[10px] leading-5 text-muted-foreground">上传参考视频时会先推送至你的 TOS 存储桶并生成访问链接供方舟读取。</p>
+        <div className="space-y-1.5">
+          <Label htmlFor="tos-auth-mode" className="text-[11px] font-medium">鉴权方式</Label>
+          <StudioSelect id="tos-auth-mode" label="TOS 鉴权方式" value={tosAuthMode} onChange={value => { setTosAuthMode(value as 've' | 'aksk'); setTosStatus(null); }} options={[{ value: 've', label: '火山引擎 CLI 统一登录（ve login，免填 AK/SK）' }, { value: 'aksk', label: '手动填写 Access Key / Secret Key' }]} className="h-9 bg-background/50 text-xs" />
+          {tosAuthMode === 've' ? <p className="text-[10px] leading-5 text-muted-foreground">复用本机 `ve login` 会话通过 `ve-tos-cli` 上传并生成临时预签名链接，无需在本项目保存 AK / SK。</p> : null}
+        </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5"><Label htmlFor="tos-ak" className="text-[11px] font-medium">Access Key (AK)</Label><Input id="tos-ak" type="password" autoComplete="off" spellCheck={false} value={tosAccessKey} onChange={e => setTosAccessKey(e.target.value)} placeholder={config.tos?.hasAccessKey ? '已配置 · 留空保持原值' : '输入 AK'} className="h-9 bg-background/50 font-mono text-xs" /></div>
-          <div className="space-y-1.5"><Label htmlFor="tos-sk" className="text-[11px] font-medium">Secret Key (SK)</Label><Input id="tos-sk" type="password" autoComplete="off" spellCheck={false} value={tosSecretKey} onChange={e => setTosSecretKey(e.target.value)} placeholder={config.tos?.hasSecretKey ? '已配置 · 留空保持原值' : '输入 SK'} className="h-9 bg-background/50 font-mono text-xs" /></div>
+          {tosAuthMode === 'aksk' ? <>
+            <div className="space-y-1.5"><Label htmlFor="tos-ak" className="text-[11px] font-medium">Access Key (AK)</Label><Input id="tos-ak" type="password" autoComplete="off" spellCheck={false} value={tosAccessKey} onChange={e => setTosAccessKey(e.target.value)} placeholder={config.tos?.hasAccessKey ? '已配置 · 留空保持原值' : '输入 AK'} className="h-9 bg-background/50 font-mono text-xs" /></div>
+            <div className="space-y-1.5"><Label htmlFor="tos-sk" className="text-[11px] font-medium">Secret Key (SK)</Label><Input id="tos-sk" type="password" autoComplete="off" spellCheck={false} value={tosSecretKey} onChange={e => setTosSecretKey(e.target.value)} placeholder={config.tos?.hasSecretKey ? '已配置 · 留空保持原值' : '输入 SK'} className="h-9 bg-background/50 font-mono text-xs" /></div>
+          </> : null}
           <div className="space-y-1.5"><Label htmlFor="tos-bucket" className="text-[11px] font-medium">Bucket（存储桶）</Label><Input id="tos-bucket" autoComplete="off" spellCheck={false} value={tosBucket} onChange={e => setTosBucket(e.target.value)} placeholder="my-seedance-bucket" className="h-9 bg-background/50 font-mono text-xs" /></div>
           <div className="space-y-1.5"><Label htmlFor="tos-region" className="text-[11px] font-medium">Region（地域）</Label><StudioSelect id="tos-region" label="TOS 地域" value={TOS_REGIONS.some(r => r.id === tosRegion) ? tosRegion : 'cn-beijing'} onChange={handleRegionChange} options={TOS_REGIONS.map(r => ({ value: r.id, label: r.label }))} className="h-9 bg-background/50 text-xs" /></div>
           <div className="space-y-1.5"><Label htmlFor="tos-endpoint" className="text-[11px] font-medium">Endpoint（接入域名）</Label><Input id="tos-endpoint" autoComplete="off" spellCheck={false} value={tosEndpoint} onChange={e => setTosEndpoint(e.target.value)} placeholder="tos-cn-beijing.volces.com" className="h-9 bg-background/50 font-mono text-xs" /></div>

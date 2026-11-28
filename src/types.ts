@@ -36,6 +36,8 @@ export type Folder = { id: string; name: string; createdAt: string; updatedAt: s
 export type Conversation = { id: string; title: string; createdAt: string; updatedAt: string; runs: Run[]; folderId?: string | null };
 export type TosConfig = {
   configured: boolean;
+  authMode?: 've' | 'aksk';
+  veProfile?: string;
   source: string | null;
   hasAccessKey: boolean;
   hasSecretKey: boolean;
