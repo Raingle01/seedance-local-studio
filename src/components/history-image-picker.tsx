@@ -186,34 +186,25 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
         <div className="shrink-0 space-y-2.5 border-y border-border/70 bg-background/40 px-5 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex items-center rounded-lg border border-border/80 bg-background/70 p-0.5" role="tablist" aria-label="会话范围筛选">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span>
-                    <button
-                      type="button"
-                      role="tab"
-                      id="history-scope-current"
-                      aria-selected={scope === 'current'}
-                      disabled={!hasActiveConversation}
-                      onClick={() => setScope('current')}
-                      className={cn(
-                        'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium transition-colors',
-                        scope === 'current'
-                          ? 'bg-primary/15 text-foreground ring-1 ring-primary/35'
-                          : 'text-muted-foreground hover:text-foreground',
-                        !hasActiveConversation && 'cursor-not-allowed opacity-45',
-                      )}
-                    >
-                      <MessageSquare className="size-3" />
-                      本会话
-                      <span className="tabular-nums text-[10px] opacity-75">{currentItems.length}</span>
-                    </button>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent className="text-xs">
-                  {hasActiveConversation ? '仅筛选当前会话中生成或上传过的图片' : '当前为新创作，暂无本会话记录，已自动展示全局图片'}
-                </TooltipContent>
-              </Tooltip>
+              <button
+                type="button"
+                role="tab"
+                id="history-scope-current"
+                aria-selected={scope === 'current'}
+                disabled={!hasActiveConversation}
+                onClick={() => setScope('current')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring',
+                  scope === 'current'
+                    ? 'bg-primary/15 text-foreground ring-1 ring-primary/35'
+                    : 'text-muted-foreground hover:text-foreground',
+                  !hasActiveConversation && 'cursor-not-allowed opacity-45',
+                )}
+              >
+                <MessageSquare className="size-3" />
+                本会话
+                <span className="tabular-nums text-[10px] opacity-75">{currentItems.length}</span>
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -221,7 +212,7 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
                 aria-selected={scope === 'global'}
                 onClick={() => setScope('global')}
                 className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium transition-colors',
+                  'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring',
                   scope === 'global'
                     ? 'bg-primary/15 text-foreground ring-1 ring-primary/35'
                     : 'text-muted-foreground hover:text-foreground',
