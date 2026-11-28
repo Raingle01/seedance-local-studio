@@ -88,12 +88,14 @@ export function useStudio() {
     if (current.assets.length > limit) { toast.error(`当前模式最多支持 ${limit} 张图片，请先移除多余图片。`); return; }
     updateDraft(normalizeDraft({ ...current, parameters: { ...current.parameters, mode } }, snapshotRef.current.config.models));
   }
-  function uploadFiles(files: FileList | File[]) {
+  function uploadFiles(files: FileList | File[], options: { source?: 'picker' | 'drop' | 'paste' } = {}) {
     const selected = [...files];
     if (!selected.length) return;
+    const pasted = options.source === 'paste';
     const destination = activeRef.current;
     setUploading(value => value + 1);
     uploadQueue.current = uploadQueue.current.then(async () => {
+      let added = 0;
       for (const file of selected) {
         let current = destination === activeRef.current ? draftRef.current : readDraft(destination);
         const models = snapshotRef.current.config.models;
@@ -102,16 +104,18 @@ export function useStudio() {
         const limit = assetLimit(spec, current.parameters.mode);
         if (current.assets.length >= limit) { toast.error(`当前模式最多添加 ${limit} 张图片。`); break; }
         try {
-          await validateImage(file, spec);
-          const asset = await api<Asset>('/api/uploads', { method: 'POST', headers: { 'Content-Type': file.type, 'X-File-Name': encodeURIComponent(file.name) }, body: file });
+          const prepared = await validateImage(file, spec, { pasted });
+          const asset = await api<Asset>('/api/uploads', { method: 'POST', headers: { 'Content-Type': prepared.type, 'X-File-Name': encodeURIComponent(prepared.name) }, body: prepared });
           const latest = destination === activeRef.current ? draftRef.current : readDraft(destination);
           const latestModel = snapshotRef.current.config.models.find(m => m.id === latest.model) || MODELS[0];
           if (latest.assets.length >= assetLimit(latestModel, latest.parameters.mode) || !assetFitsModel(asset, latestModel)) { toast.error('模型或参考图已变化，这张图片不符合当前限制。'); continue; }
           const next = normalizeDraft({ ...latest, assets: [...latest.assets, asset] }, snapshotRef.current.config.models);
           if (destination === activeRef.current) updateDraft(next);
           else storage.set(draftKey(destination), next);
+          added++;
         } catch (error) { toast.error(errorMessage(error)); }
       }
+      if (pasted && added > 0) toast.success(added > 1 ? `已粘贴 ${added} 张截图` : '已粘贴截图');
     }).catch(error => { toast.error(errorMessage(error)); }).finally(() => setUploading(value => value - 1));
   }
   async function generate() {

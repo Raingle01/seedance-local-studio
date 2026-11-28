@@ -1,4 +1,5 @@
 import { DEFAULT_MODEL, ALL_MODELS, IMAGE_SIZES } from '../../public/models.js';
+import { detectImageMime, makeImageFileName, transcodeImageToPng } from '@/lib/clipboard';
 import type { Asset, Draft, ImageParameters, Model, Parameters } from '@/types';
 
 export const defaults: Parameters = { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 5, generate_audio: true, watermark: false };
@@ -48,15 +49,37 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   if (!response.ok) throw new Error(result.error?.message || `请求失败（${response.status}）`);
   return result as T;
 }
-export async function validateImage(file: File, model: Model) {
-  if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type)) throw new Error('请选择 JPG、PNG、WEBP 或 GIF 图片。');
-  if (file.size >= 30 * 1024 * 1024) throw new Error(`${file.name} 超过单张 30MB 的限制。`);
-  const url = URL.createObjectURL(file);
+export async function validateImage(file: File, model: Model, options: { pasted?: boolean } = {}): Promise<File> {
+  const header = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+  const detected = detectImageMime(header);
+  let prepared: File;
+  if (detected) {
+    const name = makeImageFileName(detected, file.name, options.pasted);
+    prepared = file.type === detected && file.name === name
+      ? file
+      : new File([file], name, { type: detected, lastModified: file.lastModified });
+  } else if (file.type.startsWith('image/') || options.pasted) {
+    // 兼容 macOS TIFF、Windows BMP 等剪贴板截图格式，自动转为 PNG 再校验和上传。
+    try {
+      prepared = await transcodeImageToPng(file, makeImageFileName('image/png', file.name, true));
+    } catch {
+      throw new Error('请选择或粘贴有效的 JPG、PNG、WEBP 或 GIF 图片。');
+    }
+  } else {
+    throw new Error('请选择 JPG、PNG、WEBP 或 GIF 图片。');
+  }
+  if (prepared.size >= 30 * 1024 * 1024) throw new Error(`${prepared.name} 超过单张 30MB 的限制。`);
+  const url = URL.createObjectURL(prepared);
   try {
     const image = new Image(); image.src = url; await image.decode();
     const w = image.naturalWidth, h = image.naturalHeight;
-    if (!assetFitsModel({ width: w, height: h }, model)) throw new Error(model.kind === 'image' ? `${file.name} 的宽高需大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。` : `${file.name} 的尺寸需为 300–6000px，宽高比 0.4–2.5。`);
+    if (!assetFitsModel({ width: w, height: h }, model)) {
+      throw new Error(model.kind === 'image'
+        ? `${prepared.name}（${w}×${h}px）的宽高需大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。`
+        : `${prepared.name}（${w}×${h}px）的尺寸需为 300–6000px，宽高比 0.4–2.5。`);
+    }
   } finally { URL.revokeObjectURL(url); }
+  return prepared;
 }
 export const durationLabel = (value: number) => value === -1 ? '自动时长' : `${value} 秒`;
 export const ratioLabel = (value: string) => value === 'adaptive' ? '自动比例' : value;

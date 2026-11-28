@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Clock3, Film, Image as ImageIcon, ImagePlus, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Volume2, X } from 'lucide-react';
+import { ArrowUpRight, ClipboardPaste, Clock3, Film, Image as ImageIcon, ImagePlus, LoaderCircle, RectangleHorizontal, Settings2, Sparkles, Volume2, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card';
@@ -10,10 +11,13 @@ import { Separator } from '@/components/ui/separator';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { StudioSelect } from '@/components/studio-select';
-import { assetLimit } from '@/lib/studio';
+import { extractClipboardImages, readImagesFromNavigatorClipboard, shouldIgnoreGlobalPaste } from '@/lib/clipboard';
+import { assetLimit, errorMessage } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
 import type { ImageParameters, Parameters } from '@/types';
+
+const pasteShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent) ? '⌘V' : 'Ctrl+V';
 
 const optionClass = 'text-[10px] sm:text-[11px]';
 function VideoOptions({ studio }: { studio: Studio }) {
@@ -49,6 +53,8 @@ export function Composer({ studio }: { studio: Studio }) {
   const limit = assetLimit(model, p.mode);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const uploadFilesRef = useRef(studio.uploadFiles);
+  uploadFilesRef.current = studio.uploadFiles;
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
   const compact = Boolean(conversation);
@@ -57,19 +63,49 @@ export function Composer({ studio }: { studio: Studio }) {
     textarea.current.style.height = 'auto';
     textarea.current.style.height = `${Math.min(textarea.current.scrollHeight, compact ? 140 : 200)}px`;
   }, [draft.prompt, compact]);
+  useEffect(() => {
+    // 即使焦点不在输入框内，只要没有打开弹窗且不在其他输入框中，直接按 ⌘V / Ctrl+V 也能把截图粘贴进来。
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented) return;
+      const hasOpenDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+      if (shouldIgnoreGlobalPaste(event.target, hasOpenDialog)) return;
+      const files = extractClipboardImages(event.clipboardData);
+      if (!files.length) return;
+      event.preventDefault();
+      uploadFilesRef.current(files, { source: 'paste' });
+      textarea.current?.focus();
+    };
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, []);
+  async function pasteFromClipboard() {
+    try {
+      const files = await readImagesFromNavigatorClipboard();
+      if (!files.length) {
+        toast.info(`剪贴板里没有图片，请先截图后再粘贴，或直接按 ${pasteShortcut}。`);
+        return;
+      }
+      studio.uploadFiles(files, { source: 'paste' });
+      textarea.current?.focus();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }
   const hint = imageMode ? draft.assets.length ? '描述要修改的内容，用“图片1”引用参考图' : '单张输出 · 最多 10 张参考图 · 支持透明 PNG' : frames ? `${model.frameImages === 1 ? '添加一张首帧图片' : '图片 1 为首帧，图片 2 为尾帧'}${model.forceAdaptiveFrames ? ' · 自动比例' : ''}` : draft.assets.length ? '用“图片1”“图片2”在提示词中引用素材' : `${model.minDuration}–${model.maxDuration} 秒 · ${model.resolutions.join(' / ')}`;
   return <section className="mx-auto w-full max-w-[850px] shrink-0" aria-label={imageMode ? '创建图片' : '创建视频'}>
     <form id="generation-form" onSubmit={event => { event.preventDefault(); void studio.generate(); }}
       onDragEnter={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); dragDepth.current++; setDragging(true); } }}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
       onDragLeave={() => { dragDepth.current--; if (dragDepth.current <= 0) setDragging(false); }}
-      onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); studio.uploadFiles(event.dataTransfer.files); }}>
+      onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); studio.uploadFiles(event.dataTransfer.files, { source: 'drop' }); }}>
       <Card className={cn('relative overflow-visible rounded-xl border-border bg-card shadow-sm transition-colors focus-within:border-primary/45', dragging && 'border-primary')}>
         <CardHeader className={cn('flex flex-row flex-wrap items-center gap-2.5 space-y-0 px-4 pb-2 pt-4 sm:px-5', compact && 'pt-3')}>
           <StudioSelect compact id="creation-type" label="创作类型" value={imageMode ? 'image' : 'video'} onChange={value => studio.changeKind(value as 'image' | 'video')} options={[{ value: 'image', label: '图片生成' }, { value: 'video', label: '视频生成' }]} icon={imageMode ? ImageIcon : Film} className="h-8 shrink-0 px-0 text-[11px] font-medium sm:px-0" />
           <StudioSelect id="model-select" label="选择生成模型" groupLabel={imageMode ? '图片模型' : '视频模型'} value={draft.model} onChange={studio.changeModel} options={studio.snapshot.config.models.filter(m => m.kind === model.kind).map(m => ({ value: m.id, label: m.name + (m.tag === 'LEGACY' ? ' · 即将下线' : '') }))} icon={Sparkles} className="h-8 w-auto min-w-0 max-w-[min(280px,54vw)] gap-2 border-border/70 bg-secondary/60 px-2.5 text-[11px] shadow-none" />
-            <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{draft.assets.length ? <span className="ml-1 text-primary">{draft.assets.length}/{limit}</span> : null}</Button></TooltipTrigger>
-              <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
+          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{draft.assets.length ? <span className="ml-1 text-primary">{draft.assets.length}/{limit}</span> : null}</Button></TooltipTrigger>
+            <TooltipContent className="max-w-64 text-xs">JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
+          <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="paste-screenshot" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => void pasteFromClipboard()}><ClipboardPaste />粘贴截图</Button></TooltipTrigger>
+            <TooltipContent className="max-w-64 text-xs">读取剪贴板中的截图添加到输入框，也可直接在页面或输入框中按 {pasteShortcut}。</TooltipContent></Tooltip>
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
 
         </CardHeader>
@@ -89,7 +125,13 @@ export function Composer({ studio }: { studio: Studio }) {
               if (e.repeat || submitting || uploading > 0 || !studio.online) return;
               void studio.generate();
             }}
-            onPaste={e => { const files = [...e.clipboardData.items].filter(item => item.type.startsWith('image/')).map(item => item.getAsFile()).filter((file): file is File => Boolean(file)); if (files.length) { e.preventDefault(); studio.uploadFiles(files); } }} />
+            onPaste={e => {
+              const files = extractClipboardImages(e.clipboardData);
+              if (files.length) {
+                e.preventDefault();
+                studio.uploadFiles(files, { source: 'paste' });
+              }
+            }} />
           {draft.prompt.length > 300 ? <p className="px-4 pb-3 text-right text-[10px] tabular-nums text-muted-foreground sm:px-5">{draft.prompt.length} / 10,000</p> : null}
         </CardContent>
         <Separator className="bg-border/70" />
@@ -113,7 +155,7 @@ export function Composer({ studio }: { studio: Studio }) {
         {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95"><ImagePlus className="size-8 text-primary" /><p className="text-sm">放下图片，让灵感有迹可循</p><p className="text-xs text-muted-foreground">最多 {limit} 张图片</p></div> : null}
       </Card>
     </form>
-    <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">Enter 发送 · Shift + Enter 换行</span></div>
+    <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行</span></div>
     <input ref={fileInput} id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden onChange={e => { if (e.target.files) studio.uploadFiles(e.target.files); e.target.value = ''; }} />
   </section>;
 }
