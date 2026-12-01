@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Clock3, Copy, Download, Expand, ImagePlus, LoaderCircle, Pencil, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Ban, Check, Clock3, Copy, Download, Expand, ImagePlus, LoaderCircle, Pencil, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -10,18 +10,21 @@ import { Separator } from '@/components/ui/separator';
 import { Elapsed } from '@/components/run-card';
 import { activeStatuses, api, errorMessage } from '@/lib/studio';
 import { PromptBubble } from '@/components/prompt-bubble';
+import { cn } from '@/lib/utils';
 import type { ImageRun } from '@/types';
 
 export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: ImageRun; onReuse: (run: ImageRun) => void; onEdit: (run: ImageRun) => Promise<void>; onReference: (run: ImageRun) => Promise<void> }) {
   const [editing, setEditing] = useState(false);
   const [referencing, setReferencing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [imageError, setImageError] = useState(false);
   const result = run.result, p = run.parameters;
   const source = result?.localUrl || result?.remoteUrl;
   const imageDimensions = result?.size?.match(/^(\d+)x(\d+)$/);
   const aspectRatio = imageDimensions ? `${imageDimensions[1]} / ${imageDimensions[2]}` : '1 / 1';
   const running = activeStatuses.has(run.status);
-  const accountOverdue = !running && run.error?.code === 'AccountOverdueError';
+  const cancelled = run.status === 'cancelled';
+  const accountOverdue = !running && !cancelled && run.error?.code === 'AccountOverdueError';
   useEffect(() => { setImageError(false); }, [source]);
   async function copy() {
     try { await navigator.clipboard.writeText(run.prompt); toast.success('提示词已复制'); }
@@ -30,6 +33,16 @@ export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: Image
   async function cache() {
     try { await api(`/api/tasks/${run.id}/cache`, { method: 'POST' }); toast.success('正在重新保存图片'); }
     catch (error) { toast.error(errorMessage(error)); }
+  }
+  async function cancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      const updated = await api<ImageRun>(`/api/tasks/${run.id}/cancel`, { method: 'POST' });
+      if (updated.cancelMode === 'before_submit') toast.success('已在发送请求前中断生成');
+      else toast.info('已断开本地生图请求连接');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setCancelling(false); }
   }
   const backgroundLabel = (value?: string) => value === 'transparent' ? '透明背景' : value === 'opaque' ? '实色背景' : '自动背景';
   return <article data-run-id={run.id} data-kind="image" className="space-y-6">
@@ -60,8 +73,8 @@ export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: Image
           {result.cacheStatus === 'failed' ? <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={cache}><Download />重新保存</Button> : null}
         </div>
       </> : <>
-        <Card className="rounded-xl shadow-none"><CardContent className="px-5 py-6"><p className="flex items-center gap-2.5 text-sm font-medium">{running ? <LoaderCircle className="size-[18px] animate-spin text-primary" /> : <AlertTriangle className="size-[18px] text-amber-200/70" />}{running ? '正在绘制你的想象' : accountOverdue ? '账号欠费，暂时无法生成图片' : run.status === 'unknown' ? '这次图片生成的结果需要确认' : '这次图片生成没有完成'}</p><p className="mt-3 break-words text-xs leading-6 text-muted-foreground">{running ? 'Seedream 正在生成画面。完成后，图片会自动出现在这里；你可以继续创作。' : accountOverdue ? '方舟接口提示当前 API Key 所属账号存在欠费。请在火山引擎控制台核对并处理欠费，恢复服务后点击「复用提示词」重新生成。' : run.error?.message || '请检查提示词和参考图后重试。'}</p>{accountOverdue ? <Dialog><DialogTrigger asChild><Button variant="ghost" size="sm" className="mt-2 h-8 text-[11px] text-muted-foreground">查看错误详情</Button></DialogTrigger><DialogContent className="max-w-lg"><DialogHeader><DialogTitle>方舟接口错误详情</DialogTitle><DialogDescription>联系平台支持时，可以提供以下错误码与 Request ID。</DialogDescription></DialogHeader><p className="break-all text-xs font-medium">{run.error?.code}</p><p className="whitespace-pre-wrap break-all text-xs leading-6 text-muted-foreground">{run.error?.message}</p></DialogContent></Dialog> : null}{run.status === 'unknown' ? <p className="mt-3 text-xs leading-6 text-muted-foreground">连接已中断，无法确认请求是否完成。请先在方舟控制台核对请求记录，本地不会自动重复生成。</p> : null}{run.error?.code ? <Badge variant="outline" className="mt-3 max-w-full break-all rounded text-[10px] font-normal text-muted-foreground">{run.error.code}</Badge> : null}</CardContent>{running ? <><Separator /><CardFooter className="flex justify-between gap-3 px-4 py-3 text-[9px] text-muted-foreground"><span>完成后自动保存图片</span><Elapsed start={run.createdAt} /></CardFooter></> : null}</Card>
-        {!running ? <div className="mt-3 flex flex-wrap gap-2"><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />复用提示词</Button><Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button></div> : null}
+        <Card className={cn('rounded-xl shadow-none', !running && !cancelled && 'border-amber-200/15 bg-amber-100/[.025]')}><CardContent className="px-5 py-6"><p className="flex items-center gap-2.5 text-sm font-medium">{running ? <LoaderCircle className="size-[18px] animate-spin text-primary" /> : cancelled ? <Ban className="size-[18px] text-muted-foreground" /> : <AlertTriangle className="size-[18px] text-amber-200/70" />}{running ? '正在绘制你的想象' : cancelled ? '已手动中断' : accountOverdue ? '账号欠费，暂时无法生成图片' : run.status === 'unknown' ? '这次图片生成的结果需要确认' : '这次图片生成没有完成'}</p><p className="mt-3 break-words text-xs leading-6 text-muted-foreground">{running ? 'Seedream 正在生成画面。完成后，图片会自动出现在这里；你可以继续创作。' : cancelled ? (run.cancelMessage || '已手动中断本次图片生成。') : accountOverdue ? '方舟接口提示当前 API Key 所属账号存在欠费。请在火山引擎控制台核对并处理欠费，恢复服务后点击「复用提示词」重新生成。' : run.error?.message || '请检查提示词和参考图后重试。'}</p>{accountOverdue ? <Dialog><DialogTrigger asChild><Button variant="ghost" size="sm" className="mt-2 h-8 text-[11px] text-muted-foreground">查看错误详情</Button></DialogTrigger><DialogContent className="max-w-lg"><DialogHeader><DialogTitle>方舟接口错误详情</DialogTitle><DialogDescription>联系平台支持时，可以提供以下错误码与 Request ID。</DialogDescription></DialogHeader><p className="break-all text-xs font-medium">{run.error?.code}</p><p className="whitespace-pre-wrap break-all text-xs leading-6 text-muted-foreground">{run.error?.message}</p></DialogContent></Dialog> : null}{run.status === 'unknown' ? <p className="mt-3 text-xs leading-6 text-muted-foreground">连接已中断，无法确认请求是否完成。请先在方舟控制台核对请求记录，本地不会自动重复生成。</p> : null}{!cancelled && run.error?.code ? <Badge variant="outline" className="mt-3 max-w-full break-all rounded text-[10px] font-normal text-muted-foreground">{run.error.code}</Badge> : null}</CardContent>{running ? <><Separator /><CardFooter className="flex justify-between gap-3 px-4 py-3 text-[9px] text-muted-foreground"><span>完成后自动保存图片</span><Elapsed start={run.createdAt} /></CardFooter></> : null}</Card>
+        <div className="mt-3 flex flex-wrap items-center gap-2">{running ? <><Button variant="outline" size="sm" disabled={cancelling} onClick={() => void cancel()} className="h-8 text-[11px] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive">{cancelling ? <LoaderCircle className="animate-spin" /> : <Square className="!size-3 fill-current" />}{cancelling ? '正在中断…' : '中断生成'}</Button><span className="text-[11px] text-muted-foreground/75">将断开本地连接（方舟生图暂不支持云端取消）</span></> : <><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />复用提示词</Button><Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button></>}</div>
       </>}
     </div>
   </article>;

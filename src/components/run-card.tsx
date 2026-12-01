@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Clock3, Copy, Download, ExternalLink, Link2, LoaderCircle, RotateCcw, Video } from 'lucide-react';
+import { AlertTriangle, Ban, Check, Clock3, Copy, Download, ExternalLink, Link2, LoaderCircle, Play, RotateCcw, Square, Video } from 'lucide-react';
 import { toast } from 'sonner';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -22,6 +22,8 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
   const p = run.parameters;
   const [videoError, setVideoError] = useState(false);
   const [referencing, setReferencing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [resuming, setResuming] = useState(false);
   async function copy() {
     try { await navigator.clipboard.writeText(run.prompt); toast.success('提示词已复制'); }
     catch { toast.error('无法访问剪贴板，请选中文字复制。'); }
@@ -30,8 +32,34 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
     try { await api(`/api/tasks/${run.id}/${action}`, { method: 'POST' }); toast.success(action === 'cache' ? '正在重新保存视频' : '已刷新任务状态'); }
     catch (error) { toast.error(errorMessage(error)); }
   }
+  async function cancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      const updated = await api<Run>(`/api/tasks/${run.id}/cancel`, { method: 'POST' });
+      if (updated.status === 'succeeded') toast.success('任务已完成生成，已为你保留视频结果');
+      else if (updated.status === 'failed' || updated.status === 'expired') toast.info('云端任务已结束，状态已更新');
+      else if (updated.cancelMode === 'remote') toast.success('已取消方舟云端排队中的视频任务');
+      else if (updated.cancelMode === 'before_submit') toast.success('已在提交前中断生成');
+      else if (updated.cancelMode === 'local_submit') toast.info('已中止本地提交等待');
+      else toast.info('已停止本地等待（方舟不支持取消运行中任务）');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setCancelling(false); }
+  }
+  async function resume() {
+    if (resuming || !run.taskId) return;
+    setResuming(true);
+    try {
+      await api<Run>(`/api/tasks/${run.id}/recover`, { method: 'POST', body: { taskId: run.taskId } });
+      toast.success('已恢复追踪，将继续同步云端任务状态');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setResuming(false); }
+  }
   const result = run.result;
   const running = activeStatuses.has(run.status);
+  const cancelled = run.status === 'cancelled';
+  const canResumeLocal = cancelled && run.cancelMode === 'local' && Boolean(run.taskId);
+  const canRecoverManual = run.status === 'unknown' || (cancelled && run.cancelMode === 'local_submit' && !run.taskId);
   const success = run.status === 'succeeded' && result;
   const source = result?.localUrl || result?.remoteUrl;
   useEffect(() => { setVideoError(false); }, [source]);
@@ -49,8 +77,16 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
       : run.assets.length ? '多图参考' : '文生视频';
   let imageSeq = 0;
   let videoSeq = 0;
-  const statusTitle = { submitting: '正在把想法交给 Seedance', queued: '灵感已就位，正在排队', running: '你的想象，正在逐帧成形', failed: '这次生成没有完成', expired: '任务已超时', cancelled: '任务已取消', unknown: '提交结果需要确认' }[run.status] || '正在获取任务状态';
+  const cancelledTitle = run.cancelMode === 'local' ? '已停止本地等待' : run.cancelMode === 'before_submit' || run.cancelMode === 'local_submit' ? '已手动中断' : '任务已取消';
+  const statusTitle = cancelled
+    ? cancelledTitle
+    : ({ submitting: '正在把想法交给 Seedance', queued: '灵感已就位，正在排队', running: '你的想象，正在逐帧成形', failed: '这次生成没有完成', expired: '任务已超时', unknown: '提交结果需要确认' }[run.status] || '正在获取任务状态');
   const statusDescription = { submitting: '正在提交提示词和参考素材，任务创建后会自动跟进。', queued: '任务已创建。轮到你的时候，画面就会开始发生。', running: '可以继续创作，也可以先去喝杯水。完成后，视频会自动出现在这里。' }[run.status];
+  const cancelHint = run.status === 'queued'
+    ? '排队中，中断将取消方舟云端任务'
+    : run.status === 'running'
+      ? '已进入生成，方舟不支持取消云端推理，仅停止本地等待'
+      : '提交中，将中止本地请求';
   return (
     <article data-run-id={run.id} className="space-y-6">
       <div className="ml-auto flex max-w-[92%] flex-col items-end sm:max-w-[84%]">
@@ -78,8 +114,8 @@ export function RunCard({ run, onReuse, onRecover, onReference }: { run: Run; on
           <Card className="overflow-hidden rounded-xl shadow-none"><video controls playsInline preload="metadata" src={source} onError={() => setVideoError(true)} className="result-video block max-h-[min(42vh,420px)] w-full bg-black/80 object-contain" aria-label="生成的视频" />{videoError ? <p className="px-4 py-3 text-xs leading-6 text-amber-200/70">浏览器暂时无法播放该视频，可以下载后使用本地播放器打开。</p> : null}<CardFooter className="flex justify-between gap-3 px-4 py-3"><div><p className="flex items-center gap-1.5 text-xs"><Check className="size-3.5 text-primary" />你的画面，已经发生</p><p className="mt-1 text-[10px] text-muted-foreground">{result.resolution || p.resolution} · {ratioLabel(result.ratio || p.ratio)} · {durationLabel(result.duration ?? p.duration)}</p></div><span className="flex shrink-0 items-center gap-1 text-[9px] text-muted-foreground">{result.localUrl ? <Check className="size-3" /> : <Clock3 className="size-3" />}{result.localUrl ? '已保存到本机' : result.cacheStatus === 'failed' ? '尚未保存到本机' : '正在保存到本机'}</span></CardFooter>{result.cacheStatus === 'failed' ? <p className="px-4 pb-4 text-[11px] leading-5 text-amber-200/70">本地保存暂未完成：{result.cacheError}<br />可下载原视频，或点击“重新保存”。</p> : null}</Card>
           <div className="mt-3 flex flex-wrap gap-2"><Button asChild size="sm" className="h-8 text-[11px] shadow-none"><a href={result.localUrl ? `${result.localUrl}?download=1` : result.remoteUrl} download={result.localUrl ? true : undefined} target={result.localUrl ? undefined : '_blank'} rel="noreferrer"><Download />下载视频</a></Button><Button variant="outline" size="sm" disabled={referencing || (!result.localUrl && !result.remoteUrl)} className="h-8 text-[11px]" onClick={async () => { setReferencing(true); try { await onReference(run); } finally { setReferencing(false); } }}>{referencing ? <LoaderCircle className="animate-spin" /> : <Video />}{referencing ? '准备参考视频…' : '作为参考视频'}</Button><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />再次创作</Button><Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button>{result.cacheStatus === 'failed' ? <Button variant="outline" size="sm" onClick={() => taskAction('cache')} className="h-8 text-[11px]"><Download />重新保存</Button> : null}</div>
         </> : <>
-          <Card className={cn('rounded-xl shadow-none', !running && 'border-amber-200/15 bg-amber-100/[.025]')}><CardContent className="px-5 py-6"><p className="flex items-center gap-2.5 text-sm font-medium">{running ? <LoaderCircle className="size-[18px] animate-spin text-primary" /> : <AlertTriangle className="size-[18px] text-amber-200/70" />}{statusTitle}</p><p className="mt-3 break-words text-xs leading-6 text-muted-foreground">{running ? statusDescription : run.error?.message || '请检查生成参数后重试。'}</p>{running ? <div className="mt-6 flex items-center text-[10px] text-muted-foreground/60">{['提交创意', '等待生成', '画面生成', '完成'].map((step, index) => <div key={step} className="flex items-center"><span className={cn('flex items-center gap-1.5 whitespace-nowrap', index <= (run.status === 'running' ? 2 : run.status === 'queued' ? 1 : 0) && 'text-primary')}><span className="size-1 rounded-full bg-current" />{step}</span>{index < 3 ? <Separator className="mx-2 w-5 sm:mx-3 sm:w-8" /> : null}</div>)}</div> : null}{run.pollError ? <p className="mt-4 break-words text-[11px] leading-5 text-amber-200/70">状态查询暂时中断，正在自动重试：{run.pollError}</p> : null}{run.error?.code ? <Badge variant="outline" className="mt-3 max-w-full break-all rounded text-[10px] font-normal text-muted-foreground">{run.error.code}</Badge> : null}{run.status === 'unknown' ? <p className="mt-3 text-xs leading-6 text-muted-foreground">请求可能已到达方舟。请先在控制台确认；找到任务 ID 后，可恢复追踪，避免重复生成。</p> : null}</CardContent>{running ? <><Separator /><CardFooter className="flex justify-between gap-3 px-4 py-3 text-[9px] text-muted-foreground"><span className="truncate" title={run.taskId}>{run.taskId || '正在获取任务 ID'}</span><Elapsed start={run.createdAt} /></CardFooter></> : null}</Card>
-          <div className="mt-3 flex flex-wrap gap-2">{!running ? <><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />复用提示词</Button><Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button></> : null}{run.pollError ? <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => taskAction('refresh')}><RotateCcw />立即刷新</Button> : null}{run.status === 'unknown' ? <><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onRecover(run)}><Link2 />用任务 ID 恢复追踪</Button><Button asChild variant="ghost" size="sm" className="h-8 text-[11px]"><a href="https://ark.volcengine.com/region:cn-beijing/experience/gen_video?model=doubao-seedance" target="_blank" rel="noreferrer">方舟控制台<ExternalLink /></a></Button></> : null}</div>
+          <Card className={cn('rounded-xl shadow-none', !running && !cancelled && 'border-amber-200/15 bg-amber-100/[.025]')}><CardContent className="px-5 py-6"><p className="flex items-center gap-2.5 text-sm font-medium">{running ? <LoaderCircle className="size-[18px] animate-spin text-primary" /> : cancelled ? <Ban className="size-[18px] text-muted-foreground" /> : <AlertTriangle className="size-[18px] text-amber-200/70" />}{statusTitle}</p><p className="mt-3 break-words text-xs leading-6 text-muted-foreground">{running ? statusDescription : cancelled ? (run.cancelMessage || '该视频生成任务已取消。') : run.error?.message || '请检查生成参数后重试。'}</p>{running ? <div className="mt-6 flex items-center text-[10px] text-muted-foreground/60">{['提交创意', '等待生成', '画面生成', '完成'].map((step, index) => <div key={step} className="flex items-center"><span className={cn('flex items-center gap-1.5 whitespace-nowrap', index <= (run.status === 'running' ? 2 : run.status === 'queued' ? 1 : 0) && 'text-primary')}><span className="size-1 rounded-full bg-current" />{step}</span>{index < 3 ? <Separator className="mx-2 w-5 sm:mx-3 sm:w-8" /> : null}</div>)}</div> : null}{run.pollError ? <p className="mt-4 break-words text-[11px] leading-5 text-amber-200/70">状态查询暂时中断，正在自动重试：{run.pollError}</p> : null}{!cancelled && run.error?.code ? <Badge variant="outline" className="mt-3 max-w-full break-all rounded text-[10px] font-normal text-muted-foreground">{run.error.code}</Badge> : null}{run.status === 'unknown' ? <p className="mt-3 text-xs leading-6 text-muted-foreground">请求可能已到达方舟。请先在控制台确认；找到任务 ID 后，可恢复追踪，避免重复生成。</p> : null}</CardContent>{running ? <><Separator /><CardFooter className="flex justify-between gap-3 px-4 py-3 text-[9px] text-muted-foreground"><span className="truncate" title={run.taskId}>{run.taskId || '正在获取任务 ID'}</span><Elapsed start={run.createdAt} /></CardFooter></> : cancelled && run.taskId ? <><Separator /><CardFooter className="flex justify-between gap-3 px-4 py-2.5 text-[9px] text-muted-foreground"><span className="truncate" title={run.taskId}>任务 ID：{run.taskId}</span><span className="shrink-0">{run.cancelMode === 'local' ? '云端未取消' : '云端已取消'}</span></CardFooter></> : null}</Card>
+          <div className="mt-3 flex flex-wrap items-center gap-2">{running ? <><Button variant="outline" size="sm" disabled={cancelling} onClick={() => void cancel()} className="h-8 text-[11px] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive">{cancelling ? <LoaderCircle className="animate-spin" /> : <Square className="!size-3 fill-current" />}{cancelling ? '正在中断…' : '中断生成'}</Button><span className="text-[11px] text-muted-foreground/75">{cancelHint}</span></> : <><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />复用提示词</Button>{canResumeLocal ? <Button variant="outline" size="sm" disabled={resuming} className="h-8 text-[11px]" onClick={() => void resume()}>{resuming ? <LoaderCircle className="animate-spin" /> : <Play className="!size-3" />}{resuming ? '正在恢复…' : '继续追踪'}</Button> : null}<Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button></>}{run.pollError ? <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => taskAction('refresh')}><RotateCcw />立即刷新</Button> : null}{canRecoverManual ? <><Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onRecover(run)}><Link2 />用任务 ID 恢复追踪</Button><Button asChild variant="ghost" size="sm" className="h-8 text-[11px]"><a href="https://ark.volcengine.com/region:cn-beijing/experience/gen_video?model=doubao-seedance" target="_blank" rel="noreferrer">方舟控制台<ExternalLink /></a></Button></> : null}</div>
         </>}
       </div>
     </article>

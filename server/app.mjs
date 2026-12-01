@@ -443,11 +443,17 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const operations = new Set();
   const polling = new Set();
   const downloading = new Set();
+  const cancelling = new Set();
+  const cancellingTasks = new Map();
+  const runControllers = new Map();
+  const runOperations = new Map();
+  const pollControllers = new Map();
   const referencingImages = new Map();
   const referencingVideos = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
   const abort = new AbortController();
+  const USER_CANCEL = new AppError(499, '已手动中断生成。', 'UserCancelled');
   let closing = false;
   let saveQueue = Promise.resolve();
   let settingsQueue = Promise.resolve();
@@ -620,22 +626,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   }
   function allRuns() { return db.conversations.flatMap(c => c.runs); }
   function runById(id) { const run = allRuns().find(r => r.id === id); assert(run, '没有找到这个任务。', 404); return run; }
-  async function ark(path, method = 'GET', payload, timeout = 60000) {
+  async function ark(path, method = 'GET', payload, timeout = 60000, signal) {
     assert(key(), '请先在设置中填写 ARK API Key。');
+    const signals = [abort.signal, AbortSignal.timeout(timeout)];
+    if (signal) signals.push(signal);
     const response = await fetch(`${apiBase}${path}`, {
       method,
       headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(timeout)]),
+      signal: AbortSignal.any(signals),
     });
     const raw = await response.text();
+    if (response.ok && !raw.trim()) return {};
     let data;
     try { data = JSON.parse(raw); }
     catch { throw new AppError(502, `方舟返回了非 JSON 响应（HTTP ${response.status}）。`, 'InvalidResponse'); }
     if (!response.ok) throw new AppError(response.status, clean(data.error?.message || data.message || `方舟请求失败（HTTP ${response.status}）。`), data.error?.code || `HTTP_${response.status}`);
     return data;
   }
-  async function probeRemoteVideoUrl(rawUrl, createdAt) {
+  async function probeRemoteVideoUrl(rawUrl, createdAt, extraSignal) {
     if (typeof rawUrl !== 'string' || !isAllowedRemoteProtocol(rawUrl, apiBase)) return { ok: false };
     const marginMs = 30 * 60 * 1000; // 距过期不足 30 分钟视为即将过期，避免任务排队中途失效
     const signedExpiry = parseSignedUrlExpiryMs(rawUrl);
@@ -646,7 +655,9 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (Number.isFinite(createdMs) && Date.now() - createdMs >= 23 * 60 * 60 * 1000) return { ok: false };
     }
     try {
-      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
+      const signals = [abort.signal, AbortSignal.timeout(5000)];
+      if (extraSignal) signals.push(extraSignal);
+      const signal = AbortSignal.any(signals);
       let response = await fetch(rawUrl, { method: 'HEAD', signal });
       if (response.status === 405) {
         response = await fetch(rawUrl, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal });
@@ -664,7 +675,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       return { ok: false };
     }
   }
-  async function uploadLocalVideoAssetToStorage(asset, sourcePath, storage) {
+  async function uploadLocalVideoAssetToStorage(asset, sourcePath, storage, extraSignal) {
     let sourceStat;
     try { sourceStat = await stat(sourcePath); }
     catch { throw new AppError(409, '本机视频文件不存在，请先点击「重新保存」。'); }
@@ -689,7 +700,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
     const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const objectKey = `${storage.config.prefix}/${dateFolder}/${filename}`;
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]);
+    const signal = AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(300000)]);
     const uploaded = storage.provider === 'cos'
       ? await putFileToCos({
         config: storage.config,
@@ -740,7 +751,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     next[storage.provider] = meta;
     return next;
   }
-  async function resolveVideoReferenceUrl(asset) {
+  async function resolveVideoReferenceUrl(asset, signal) {
     const currentTos = effectiveTos();
     const currentCos = effectiveCos();
     const currentOss = effectiveOss();
@@ -767,17 +778,18 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         region: asset.tos.region || currentTos.region,
         endpoint: asset.tos.endpoint || currentTos.endpoint,
         publicBaseUrl: asset.tos.publicBaseUrl ?? currentTos.publicBaseUrl,
-      }, asset.tos.key, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]), veBin });
+      }, asset.tos.key, { signal: AbortSignal.any([abort.signal, ...(signal ? [signal] : []), AbortSignal.timeout(30000)]), veBin });
     }
     // 历史视频直用方舟 24 小时临时链接时，提交前再校验一次；若已过期则自动补传本机副本到当前对象存储。
     if (asset.remoteSource === 'ark') {
-      const probe = await probeRemoteVideoUrl(asset.remoteUrl, asset.sourceCreatedAt);
+      const probe = await probeRemoteVideoUrl(asset.remoteUrl, asset.sourceCreatedAt, signal);
       if (probe.ok) return asset.remoteUrl;
+      if (signal?.aborted) throw signal.reason;
       const storage = activeStorage();
       assert(storage.configured, '参考视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS）后重试。', 400);
       assert(asset.filename, '参考视频的方舟临时链接已过期且缺少本机副本，请重新上传。', 409);
       const localPath = join(dataDir, 'uploads', asset.filename);
-      const upgraded = await uploadLocalVideoAssetToStorage(asset, localPath, storage);
+      const upgraded = await uploadLocalVideoAssetToStorage(asset, localPath, storage, signal);
       Object.assign(asset, upgraded);
       const uploadEntry = db.uploads.find(a => a.id === asset.id);
       if (uploadEntry && uploadEntry !== asset) Object.assign(uploadEntry, upgraded);
@@ -786,16 +798,17 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
     return asset.remoteUrl;
   }
-  async function payloadFor(run) {
+  async function payloadFor(run, signal) {
     const content = run.prompt ? [{ type: 'text', text: run.prompt }] : [];
     let imageIndex = 0;
     for (const asset of run.assets) {
+      if (signal?.aborted) throw signal.reason;
       if (asset.kind === 'video') {
-        const videoUrl = await resolveVideoReferenceUrl(asset);
+        const videoUrl = await resolveVideoReferenceUrl(asset, signal);
         assert(typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl), '参考视频访问链接无效，请重新上传。');
         content.push({ type: 'video_url', video_url: { url: videoUrl }, role: 'reference_video' });
       } else {
-        const bytes = await readFile(join(dataDir, 'uploads', asset.filename));
+        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
         content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: run.parameters.mode === 'frames' ? (imageIndex ? 'last_frame' : 'first_frame') : 'reference_image' });
         imageIndex++;
       }
@@ -805,32 +818,149 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (!spec.audio) delete parameters.generate_audio;
     return { model: run.model, content, ...parameters, ...(spec.omniType && mode === 'reference' && run.assets.length ? { omni_reference_task_type: omniTaskType || 'reference' } : {}) };
   }
-  async function submit(run) {
+  function cancelMessageFor(run, mode, detail = '') {
+    if (run.kind === 'image') {
+      if (mode === 'before_submit') return '已在发送请求前手动中断，未调用方舟图片生成接口，不会产生计费。';
+      return '已断开本地生图请求连接。方舟图片生成接口为同步请求，暂不支持云端取消；若云端已完成推理，仍可能产生计费。';
+    }
+    if (mode === 'before_submit') return '已在提交前手动中断，未向方舟创建视频生成任务，不会产生计费。';
+    if (mode === 'local_submit') return '已中止本地提交等待。请求可能已到达方舟，请留意方舟控制台任务列表；若已创建任务，可用任务 ID 恢复追踪。';
+    if (mode === 'remote') return '已取消方舟云端排队中的视频生成任务，不会进入生成或计费。';
+    if (detail) return `无法取消方舟云端任务（${detail}），已停止本地等待与轮询。云端任务仍可能继续执行并计费，如需获取结果可点击「继续追踪」。`;
+    return '方舟 API 仅支持取消排队中的任务，暂不支持取消已进入生成中的视频任务。已停止本地等待与轮询，云端任务仍可能继续执行并计费；如需获取结果可点击「继续追踪」。';
+  }
+  function markCancelled(run, mode, detail = '') {
+    run.status = 'cancelled';
+    run.cancelMode = mode;
+    run.cancelMessage = cancelMessageFor(run, mode, detail);
+    delete run.error;
+    delete run.pollError;
+    pollFailures.delete(run.id);
+    nextPoll.delete(run.id);
+    run.updatedAt = new Date().toISOString();
+  }
+  function clearRunSubmission(runId, controller) {
+    if (runControllers.get(runId) === controller) runControllers.delete(runId);
+    if (runOperations.get(runId)?.controller === controller) runOperations.delete(runId);
+  }
+  async function cancelQueuedVideoTask(run) {
+    if (!run.taskId) {
+      markCancelled(run, 'local_submit');
+      await changed();
+      return run;
+    }
+    // 方舟 DELETE 接口仅支持取消 queued 状态；对 succeeded 等终态调用 DELETE 会删除云端记录，
+    // 对 running 状态调用 DELETE 会被方舟拒绝。先查询最新状态可避免误删刚完成的视频。
+    let remote;
     try {
-      const payload = await payloadFor(run);
-      const result = await ark('/contents/generations/tasks', 'POST', payload);
-      assert(typeof result.id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(result.id), '方舟未返回有效的任务 ID。', 502);
-      run.taskId = result.id;
-      run.status = 'queued';
+      remote = await ark(`/contents/generations/tasks/${encodeURIComponent(run.taskId)}`, 'GET', undefined, 15000);
+      assert(REMOTE_STATES.has(remote.status), '方舟返回了未知任务状态。', 502);
+    } catch (error) {
+      markCancelled(run, 'local', `查询状态失败：${clean(error.message)}`);
+      await changed();
+      return run;
+    }
+    if (remote.status === 'succeeded' && typeof remote.content?.video_url === 'string') {
+      run.status = 'succeeded';
+      delete run.error;
+      delete run.pollError;
+      delete run.cancelMode;
+      delete run.cancelMessage;
+      pollFailures.delete(run.id);
+      nextPoll.delete(run.id);
+      run.result = { remoteUrl: remote.content.video_url, resolution: remote.resolution, ratio: remote.ratio, duration: remote.duration, seed: remote.seed, usage: remote.usage, cacheStatus: 'pending' };
       run.updatedAt = new Date().toISOString();
       await changed();
+      background(() => cacheVideo(run));
+      return run;
+    }
+    if (remote.status === 'cancelled') {
+      markCancelled(run, 'remote');
+      await changed();
+      return run;
+    }
+    if (remote.status === 'failed' || remote.status === 'expired') {
+      run.status = remote.status;
+      delete run.pollError;
+      delete run.cancelMode;
+      delete run.cancelMessage;
+      pollFailures.delete(run.id);
+      nextPoll.delete(run.id);
+      if (remote.error) run.error = { code: clean(remote.error.code), message: clean(remote.error.message) };
+      run.updatedAt = new Date().toISOString();
+      await changed();
+      return run;
+    }
+    if (remote.status === 'running') {
+      markCancelled(run, 'local');
+      await changed();
+      return run;
+    }
+    if (remote.status !== 'queued') {
+      markCancelled(run, 'local', '方舟返回了未就绪的结果状态');
+      await changed();
+      return run;
+    }
+    try {
+      await ark(`/contents/generations/tasks/${encodeURIComponent(run.taskId)}`, 'DELETE', undefined, 15000);
+      markCancelled(run, 'remote');
+      await changed();
+      return run;
+    } catch (error) {
+      // 若在 GET 与 DELETE 的极短间隔内进入 running 或遇到网络异常，保留 taskId 并降级为本地停止。
+      markCancelled(run, 'local', clean(error.message));
+      await changed();
+      return run;
+    }
+  }
+  async function submit(run, controller = new AbortController()) {
+    let sent = false;
+    try {
+      const payload = await payloadFor(run, controller.signal);
+      if (controller.signal.aborted || cancelling.has(run.id)) {
+        markCancelled(run, 'before_submit');
+        await changed();
+        return;
+      }
+      sent = true;
+      const result = await ark('/contents/generations/tasks', 'POST', payload, 60000, controller.signal);
+      assert(typeof result.id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(result.id), '方舟未返回有效的任务 ID。', 502);
+      run.taskId = result.id;
+      if (controller.signal.aborted || cancelling.has(run.id)) {
+        await cancelQueuedVideoTask(run);
+        return;
+      }
+      run.status = 'queued';
+      run.updatedAt = new Date().toISOString();
+      clearRunSubmission(run.id, controller);
+      await changed();
+      if (cancelling.has(run.id) || run.status !== 'queued') return;
       await poll(run);
     } catch (error) {
+      if (controller.signal.aborted) {
+        markCancelled(run, sent ? 'local_submit' : 'before_submit');
+        await changed();
+        return;
+      }
       // An ambiguous POST must never be silently retried: it may already be billable.
       run.status = error instanceof AppError && error.status >= 400 && error.status < 500 ? 'failed' : 'unknown';
       run.error = { message: clean(error.message), code: error.code || 'SubmissionUncertain' };
       run.updatedAt = new Date().toISOString();
       await changed();
+    } finally {
+      clearRunSubmission(run.id, controller);
     }
   }
-  async function submitImage(run) {
+  async function submitImage(run, controller = new AbortController()) {
     let sent = false;
     try {
       const images = [];
       for (const asset of run.assets) {
-        const bytes = await readFile(join(dataDir, 'uploads', asset.filename));
+        if (controller.signal.aborted) throw controller.signal.reason;
+        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), { signal: controller.signal });
         images.push(`data:${asset.mime};base64,${bytes.toString('base64')}`);
       }
+      if (controller.signal.aborted) throw controller.signal.reason;
       const { resolution, ratio, output_format, background: imageBackground, watermark } = run.parameters;
       const payload = {
         model: run.model, prompt: run.prompt,
@@ -841,10 +971,12 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       run.status = 'running';
       run.updatedAt = new Date().toISOString();
       await changed();
+      if (controller.signal.aborted) throw controller.signal.reason;
       sent = true;
       // Seedream 5.5 returns the finished image in this response. It has no
       // video-style task ID, polling endpoint or stream of partial images.
-      const result = await ark('/images/generations', 'POST', payload, imageTimeout);
+      const result = await ark('/images/generations', 'POST', payload, imageTimeout, controller.signal);
+      if (controller.signal.aborted) throw controller.signal.reason;
       if (result.error || result.data?.[0]?.error) {
         const error = result.error || result.data[0].error;
         throw new AppError(422, clean(error.message), error.code || 'ImageGenerationFailed');
@@ -853,16 +985,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       assert(typeof item?.url === 'string', '方舟未返回有效的图片地址。', 502);
       const remote = new URL(item.url);
       assert(remote.protocol === 'https:' || (apiBase !== API_BASE && remote.protocol === 'http:'), '图片地址协议不受支持。', 502);
+      if (controller.signal.aborted) throw controller.signal.reason;
       run.result = { remoteUrl: item.url, size: item.size, output_format: item.output_format || output_format, background: item.background || imageBackground, usage: result.usage, cacheStatus: 'pending' };
       run.status = 'succeeded';
       run.updatedAt = new Date().toISOString();
+      clearRunSubmission(run.id, controller);
       await changed();
       await cacheImage(run);
     } catch (error) {
+      if (controller.signal.aborted) {
+        markCancelled(run, sent ? 'local' : 'before_submit');
+        await changed();
+        return;
+      }
       run.status = !sent || (error instanceof AppError && error.status >= 400 && error.status < 500) ? 'failed' : 'unknown';
       run.error = { message: clean(error.message), code: error.code || (sent ? 'ImageResultUncertain' : 'ImagePreparationFailed') };
       run.updatedAt = new Date().toISOString();
       await changed();
+    } finally {
+      clearRunSubmission(run.id, controller);
     }
   }
   async function cacheImage(run) {
@@ -1102,16 +1243,23 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
   }
   async function poll(run) {
-    if (run.kind === 'image' || !run.taskId || !['queued', 'running'].includes(run.status) || polling.has(run.id)) return;
+    if (run.kind === 'image' || !run.taskId || !['queued', 'running'].includes(run.status) || polling.has(run.id) || cancelling.has(run.id)) return;
     polling.add(run.id);
+    const pollController = new AbortController();
+    pollControllers.set(run.id, pollController);
     try {
-      const result = await ark(`/contents/generations/tasks/${encodeURIComponent(run.taskId)}`);
+      const result = await ark(`/contents/generations/tasks/${encodeURIComponent(run.taskId)}`, 'GET', undefined, 60000, pollController.signal);
+      if (pollController.signal.aborted || cancelling.has(run.id) || !['queued', 'running'].includes(run.status)) return;
       assert(REMOTE_STATES.has(result.status), '方舟返回了未知任务状态。', 502);
       run.status = result.status;
       run.updatedAt = new Date().toISOString();
       delete run.pollError;
       pollFailures.delete(run.id);
       if (result.error) run.error = { code: clean(result.error.code), message: clean(result.error.message) };
+      if (result.status === 'cancelled') {
+        run.cancelMode ??= 'remote';
+        run.cancelMessage ??= '该视频生成任务已在方舟云端取消。';
+      }
       if (result.status === 'succeeded') {
         assert(typeof result.content?.video_url === 'string', '任务已完成，但尚未返回视频地址。', 502);
         run.result = { remoteUrl: result.content.video_url, resolution: result.resolution, ratio: result.ratio, duration: result.duration, seed: result.seed, usage: result.usage, cacheStatus: 'pending' };
@@ -1120,6 +1268,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (run.result) background(() => cacheVideo(run));
       nextPoll.set(run.id, Date.now() + pollInterval);
     } catch (error) {
+      if (pollController.signal.aborted || cancelling.has(run.id) || !['queued', 'running'].includes(run.status)) return;
       // A failed status query says nothing about the outcome of the generation.
       if (run.status === 'succeeded' && !run.result) run.status = 'running';
       const failures = (pollFailures.get(run.id) || 0) + 1;
@@ -1127,7 +1276,66 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       run.pollError = clean(error.message);
       nextPoll.set(run.id, Date.now() + Math.min(pollInterval * 2 ** Math.min(failures, 4), 60000));
       await changed();
-    } finally { polling.delete(run.id); }
+    } finally {
+      if (pollControllers.get(run.id) === pollController) pollControllers.delete(run.id);
+      polling.delete(run.id);
+    }
+  }
+  async function cancelTask(run) {
+    const inflight = cancellingTasks.get(run.id);
+    if (inflight) return inflight;
+    if (run.status === 'cancelled') return run;
+    assert(ACTIVE.has(run.status), '该任务已结束，无法中断。', 409);
+    const task = (async () => {
+      cancelling.add(run.id);
+      const pollController = pollControllers.get(run.id);
+      if (pollController) pollController.abort(USER_CANCEL);
+      try {
+        if (run.kind === 'image') {
+          const controller = runControllers.get(run.id);
+          const operation = runOperations.get(run.id)?.promise;
+          if (controller) {
+            controller.abort(USER_CANCEL);
+            if (operation) await operation;
+            return run;
+          }
+          if (ACTIVE.has(run.status)) {
+            markCancelled(run, 'local');
+            await changed();
+          }
+          return run;
+        }
+        // 视频任务：提交阶段中止本地请求；排队阶段调用方舟 DELETE 取消；运行中仅停止本地等待。
+        if (run.status === 'submitting') {
+          const controller = runControllers.get(run.id);
+          const operation = runOperations.get(run.id)?.promise;
+          if (controller) {
+            controller.abort(USER_CANCEL);
+            if (operation) await operation;
+            return run;
+          }
+          if (run.status === 'submitting') {
+            markCancelled(run, 'local_submit');
+            await changed();
+            return run;
+          }
+        }
+        if (run.status === 'queued') {
+          return await cancelQueuedVideoTask(run);
+        }
+        if (run.status === 'running') {
+          markCancelled(run, 'local');
+          await changed();
+          return run;
+        }
+        return run;
+      } finally {
+        cancelling.delete(run.id);
+      }
+    })();
+    cancellingTasks.set(run.id, task);
+    try { return await task; }
+    finally { cancellingTasks.delete(run.id); }
   }
 
   for (const run of allRuns()) {
@@ -1144,7 +1352,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     let available = 4 - polling.size;
     for (const run of allRuns()) {
       if (available <= 0) break;
-      if (run.kind !== 'image' && ['queued', 'running'].includes(run.status) && Date.now() >= (nextPoll.get(run.id) || 0) && !polling.has(run.id)) {
+      if (run.kind !== 'image' && ['queued', 'running'].includes(run.status) && Date.now() >= (nextPoll.get(run.id) || 0) && !polling.has(run.id) && !cancelling.has(run.id)) {
         available--;
         nextPoll.set(run.id, Date.now() + pollInterval);
         background(() => poll(run));
@@ -1401,12 +1609,15 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         conversation.runs.push(run);
         conversation.updatedAt = now;
         await changed();
-        background(() => run.kind === 'image' ? submitImage(run) : submit(run));
+        const controller = new AbortController();
+        runControllers.set(run.id, controller);
+        const promise = background(() => run.kind === 'image' ? submitImage(run, controller) : submit(run, controller));
+        runOperations.set(run.id, { controller, promise });
         return json(res, 202, { conversationId: conversation.id, run });
       }
       if (path === '/api/conversations' && req.method === 'DELETE') {
         const runs = allRuns();
-        assert(!runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id)), '仍有任务在生成或保存，请完成后再清空。', 409);
+        assert(!runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id) || cancelling.has(r.id)), '仍有任务在生成或保存，请完成后再清空。', 409);
         const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
         const files = new Set();
         const usedUploads = new Set();
@@ -1458,7 +1669,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         }
         if (req.method === 'DELETE') {
           const members = db.conversations.filter(c => c.folderId === folder.id);
-          assert(!members.some(c => c.runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id))), '文件夹内仍有任务在生成或保存，请完成后再删除。', 409);
+          assert(!members.some(c => c.runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id) || cancelling.has(r.id))), '文件夹内仍有任务在生成或保存，请完成后再删除。', 409);
           const survivors = db.conversations.filter(c => c.folderId !== folder.id);
           const stillUsed = new Set(survivors.flatMap(c => c.runs).flatMap(r => r.assets).map(a => a?.id));
           const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
@@ -1509,28 +1720,37 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           return json(res, 200, conversation);
         }
         if (req.method === 'DELETE') {
-          assert(!conversation.runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id)), '该会话仍有任务在生成或保存，请完成后再删除。', 409);
+          assert(!conversation.runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id) || cancelling.has(r.id)), '该会话仍有任务在生成或保存，请完成后再删除。', 409);
           db.conversations.splice(db.conversations.indexOf(conversation), 1);
           await changed();
           return json(res, 200, { ok: true });
         }
       }
-      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)\/(refresh|cache|recover|reference)$/);
+      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)\/(refresh|cache|recover|reference|cancel)$/);
       if (taskRoute && req.method === 'POST') {
         const run = runById(taskRoute[1]);
         if (taskRoute[2] === 'reference') return json(res, 200, await (run.kind === 'image' ? referenceFromImage(run) : referenceFromVideo(run)));
+        if (taskRoute[2] === 'cancel') return json(res, 200, await cancelTask(run));
         if (taskRoute[2] === 'refresh') { assert(run.kind !== 'image', '图片生成没有独立的状态查询接口。'); await poll(run); }
         if (taskRoute[2] === 'cache') {
           assert(run.result?.remoteUrl, '尚未生成可保存的结果。');
           background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
         }
         if (taskRoute[2] === 'recover') {
-          assert(run.kind !== 'image' && run.status === 'unknown', '此任务不支持通过视频任务 ID 恢复。');
+          const canRecover = run.kind !== 'image' && (run.status === 'unknown' || (run.status === 'cancelled' && (run.cancelMode === 'local' || run.cancelMode === 'local_submit')));
+          assert(canRecover, '此任务不支持通过视频任务 ID 恢复。');
           const input = await jsonBody(req);
-          assert(typeof input.taskId === 'string' && /^cgt-[a-zA-Z0-9_-]{4,180}$/.test(input.taskId), '请填写方舟控制台中的 cgt- 视频任务 ID。');
-          run.taskId = input.taskId;
+          const taskId = input.taskId !== undefined ? input.taskId : run.taskId;
+          assert(typeof taskId === 'string' && /^cgt-[a-zA-Z0-9_-]{4,180}$/.test(taskId), '请填写方舟控制台中的 cgt- 视频任务 ID。');
+          run.taskId = taskId;
           run.status = 'queued';
           delete run.error;
+          delete run.pollError;
+          delete run.cancelMode;
+          delete run.cancelMessage;
+          pollFailures.delete(run.id);
+          nextPoll.delete(run.id);
+          run.updatedAt = new Date().toISOString();
           await changed();
           background(() => poll(run));
         }

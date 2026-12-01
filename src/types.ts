@@ -27,10 +27,12 @@ export type OmniTaskType = 'reference' | 'edit' | 'extend' | 'auto';
 export type Parameters = { mode: 'reference' | 'frames'; omniTaskType?: OmniTaskType; ratio: string; resolution: string; duration: number; generate_audio: boolean; watermark: boolean };
 export type ImageParameters = { ratio: string; resolution: string; output_format: 'png' | 'jpeg'; background: 'auto' | 'transparent' | 'opaque'; watermark: boolean };
 export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; model: string };
+export type CancelMode = 'remote' | 'local' | 'before_submit' | 'local_submit';
 type RunBase<P> = {
   id: string; requestId: string; taskId?: string; prompt: string; assets: Asset[]; parameters: P;
   model: string; modelName?: string; modelProfile?: string; status: string; createdAt: string; updatedAt: string;
   error?: { code: string; message: string }; pollError?: string;
+  cancelMode?: CancelMode; cancelMessage?: string;
 };
 type ResultBase = { remoteUrl: string; localUrl?: string; cacheStatus: string; cacheError?: string; usage?: { total_tokens: number; generated_images?: number } };
 export type VideoRun = RunBase<Parameters> & { kind?: 'video'; result?: ResultBase & { resolution?: string; ratio?: string; duration?: number } };

@@ -35,17 +35,27 @@ export function png(width = 400, height = 400, alpha = false) {
   }
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
 }
-export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), imageDelay = 40, imageTimeout = 300000, veBin = '' } = {}) {
+export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), imageDelay = 40, videoPostDelay = 0, imageTimeout = 300000, veBin = '' } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'seedance-test-'));
   const calls = [];
+  const deleteCalls = [];
   const tasks = new Map();
   let mediaDownloads = 0;
   let imageDownloads = 0;
+  let imageAborts = 0;
+  let videoPostAborts = 0;
   let brokenImageDownload = false;
   let expiredVideoUrl = false;
+  let rejectDelete = false;
   let imagePolls = 0;
   let hold = false;
   let url;
+  const currentTaskStatus = task => {
+    if (task.cancelled) return 'cancelled';
+    if (typeof hold === 'string') return hold;
+    if (hold) return 'running';
+    return task.count < 2 ? 'queued' : task.count < 4 ? 'running' : task.prompt.includes('[fail]') ? 'failed' : 'succeeded';
+  };
   const upstream = http.createServer(async (req, res) => {
     if (req.url === '/fixture.mp4') {
       if (expiredVideoUrl) { res.writeHead(403); res.end('Expired'); return; }
@@ -62,35 +72,67 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
       if (prompt.includes('[reject]')) { res.writeHead(400); res.end(JSON.stringify({ error: { code: 'InvalidParameter', message: '参考参数不合法' } })); return; }
       if (prompt.includes('[uncertain]')) { req.socket.destroy(); return; }
       if (req.url === '/api/v3/images/generations') {
-        await new Promise(resolve => { const timer = setTimeout(resolve, imageDelay); res.once('close', () => { clearTimeout(timer); resolve(); }); });
-        if (res.destroyed) return;
+        let finished = false;
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { finished = true; resolve(); }, imageDelay);
+          res.once('close', () => { clearTimeout(timer); if (!finished) imageAborts++; resolve(); });
+        });
+        if (res.destroyed || !finished) return;
         if (prompt.includes('[fail]')) { res.end(JSON.stringify({ data: [{ error: { code: 'ImageGenerationFailed', message: '测试：图片生成失败' } }] })); return; }
         res.end(JSON.stringify({ model: body.model, created: Math.floor(Date.now() / 1000), data: [{ url: `${url}/fixture.png`, size: '1024x1024', output_format: 'png', background: body.background === 'auto' ? 'opaque' : body.background }], usage: { generated_images: 1, input_images: body.image ? [].concat(body.image).length : 0, total_tokens: 4096 } })); return;
       }
+      if (videoPostDelay > 0) {
+        let finished = false;
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { finished = true; resolve(); }, videoPostDelay);
+          res.once('close', () => { clearTimeout(timer); if (!finished) videoPostAborts++; resolve(); });
+        });
+        if (res.destroyed || !finished) return;
+      }
       const id = `cgt-test-${calls.length}`;
-      tasks.set(id, { count: 0, prompt, body });
+      tasks.set(id, { count: 0, prompt, body, cancelled: false });
       res.end(JSON.stringify({ id })); return;
     }
     const id = req.url.split('/').pop();
     if (req.url.startsWith('/api/v3/images/')) imagePolls++;
     const task = tasks.get(id);
     if (!task) { res.writeHead(404); res.end(JSON.stringify({ error: { code: 'NotFound', message: '任务不存在' } })); return; }
+    if (req.method === 'DELETE') {
+      const statusBefore = currentTaskStatus(task);
+      deleteCalls.push({ id, path: req.url, statusBefore, authorization: req.headers.authorization });
+      if (rejectDelete || statusBefore === 'running') {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: { code: 'InvalidTaskState', message: '运行中的任务不支持取消' } }));
+        return;
+      }
+      if (statusBefore === 'queued') {
+        task.cancelled = true;
+        res.end(JSON.stringify({}));
+        return;
+      }
+      tasks.delete(id);
+      res.end(JSON.stringify({}));
+      return;
+    }
     task.count++;
     if (task.prompt.includes('[transient]') && task.count === 2) { res.writeHead(429); res.end(JSON.stringify({ error: { code: 'RateLimit', message: '查询限流，请重试' } })); return; }
-    const status = hold ? 'running' : task.count < 2 ? 'queued' : task.count < 4 ? 'running' : task.prompt.includes('[fail]') ? 'failed' : 'succeeded';
+    const status = currentTaskStatus(task);
     res.end(JSON.stringify({ id, status, ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：内容生成失败' } } : {}), ...(status === 'succeeded' ? { content: { video_url: `${url}/fixture.mp4` }, duration: task.body.duration === -1 ? 7 : task.body.duration, ratio: task.body.ratio === 'adaptive' ? '1:1' : task.body.ratio, resolution: task.body.resolution, usage: { total_tokens: 12345 } } : {}) }));
   });
   url = await listen(upstream);
   let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, veBin });
   let base = await listen(app.server, port);
   return {
-    dataDir, calls, tasks,
+    dataDir, calls, deleteCalls, tasks,
     get base() { return base; },
     get mediaDownloads() { return mediaDownloads; },
     get imageDownloads() { return imageDownloads; },
+    get imageAborts() { return imageAborts; },
+    get videoPostAborts() { return videoPostAborts; },
     get imagePolls() { return imagePolls; },
     failImageDownload(value) { brokenImageDownload = value; },
     expireVideoUrl(value) { expiredVideoUrl = value; },
+    rejectDelete(value) { rejectDelete = value; },
     hold(value) { hold = value; },
     async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, veBin }); base = await listen(app.server, port); },
     async close() { await app.close(); await new Promise(resolve => { upstream.close(resolve); upstream.closeIdleConnections(); }); if (!keepData) await rm(dataDir, { recursive: true, force: true }); },
