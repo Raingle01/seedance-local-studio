@@ -32,7 +32,6 @@ export type HistoryImageItem = {
 };
 
 const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
-const MAX_AUDIO_REF_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function isNonImageAsset(asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voiceUri'>>): boolean {
   return asset.kind === 'video' || asset.kind === 'audio' || asset.kind === 'voice' || Boolean(asset.voiceUri) || Boolean(asset.mime?.startsWith('video/')) || Boolean(asset.mime?.startsWith('audio/'));
@@ -201,9 +200,11 @@ export function getHistoryImageCompatibility(
   item: Pick<HistoryImageItem, 'width' | 'height' | 'size'>,
   model: Pick<Model, 'kind'>,
 ): { compatible: boolean; reason?: string } {
-  const maxBytes = model.kind === 'audio' ? MAX_AUDIO_REF_IMAGE_BYTES : MAX_IMAGE_BYTES;
-  if (typeof item.size === 'number' && item.size >= maxBytes) {
-    return { compatible: false, reason: model.kind === 'audio' ? '超过 Seed Audio 1.5 单张 10MB 的参考图体积限制' : '超过单张 30MB 的参考图体积限制' };
+  if (model.kind === 'audio') {
+    return { compatible: false, reason: '音频生成不支持参考图片' };
+  }
+  if (typeof item.size === 'number' && item.size >= MAX_IMAGE_BYTES) {
+    return { compatible: false, reason: '超过单张 30MB 的参考图体积限制' };
   }
   const w = item.width;
   const h = item.height;
@@ -217,5 +218,5 @@ export function getHistoryImageCompatibility(
   const ok = Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= 0.4 && w / h <= 2.5;
   return ok
     ? { compatible: true }
-    : { compatible: false, reason: `尺寸 ${w}×${h} 不符合${model.kind === 'audio' ? '音频参考图' : '视频'}要求（需 300–6000px，宽高比 0.4–2.5）` };
+    : { compatible: false, reason: `尺寸 ${w}×${h} 不符合视频要求（需 300–6000px，宽高比 0.4–2.5）` };
 }

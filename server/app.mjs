@@ -506,15 +506,9 @@ export function validateAudioGeneration(input, uploads, spec = AUDIO_MODELS[0], 
   };
 
   if (taskType === 'generate') {
-    assert(imageAssets.length <= (spec.maxReferences || 1), `${spec.name} 最多支持 ${spec.maxReferences || 1} 张参考图片。`);
+    assert(imageAssets.length === 0, '音频生成不支持参考图片，请先移除参考图片。');
     assert(videoAssets.length <= (spec.maxVideoReferences || 1), `${spec.name} 最多支持 ${spec.maxVideoReferences || 1} 段参考视频。`);
     assert(audioAssets.length + voiceAssets.length <= (spec.maxAudioReferences || 6), `${spec.name} 最多支持 ${spec.maxAudioReferences || 6} 段参考音频（含预置/注册音色）。`);
-    assert(!(imageAssets.length > 0 && (videoAssets.length > 0 || audioAssets.length > 0 || voiceAssets.length > 0)), '参考图片不能与参考音频、音色或参考视频同时传入。');
-    if (imageAssets.length > 0) {
-      const maxImageBytes = (spec.maxImageSizeMB || 10) * MB;
-      for (const img of imageAssets) assert(img.size <= maxImageBytes, `${spec.name} 单张参考图片不能超过 ${spec.maxImageSizeMB || 10}MB。`);
-      validateAssetDimensions(imageAssets, false);
-    }
     for (const vid of videoAssets) validateAudioVideoAsset(vid);
     const maxAudioBytes = (spec.maxAudioSizeMB || 15) * MB;
     let totalAudioDuration = 0;
@@ -1284,8 +1278,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         assert(typeof videoUrl === 'string' && (/^https?:\/\//i.test(videoUrl) || /^tos:\/\//i.test(videoUrl)), '视频访问链接无效，请重新上传。');
         content.push({ type: 'video_url', video_url: { url: videoUrl }, role: taskType === 'dubbing' ? 'dubbing_video' : 'reference_video' });
       } else {
-        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
-        content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: 'reference_image' });
+        throw new AppError(400, '音频生成不支持参考图片，请先移除参考图片。');
       }
     }
     const audio_config = { sample_rate: p.sample_rate };

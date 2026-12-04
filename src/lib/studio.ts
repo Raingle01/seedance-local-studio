@@ -27,9 +27,9 @@ export const isVoiceAsset = (asset: Partial<Pick<Asset, 'kind' | 'voiceUri'>>) =
 export const isAudioAsset = (asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voiceUri'>>) => !isVoiceAsset(asset) && (asset.kind === 'audio' || Boolean(asset.mime?.startsWith('audio/')));
 export const isImageAsset = (asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voiceUri'>>) => !isVideoAsset(asset) && !isAudioAsset(asset) && !isVoiceAsset(asset);
 
-export const assetLimit = (model: Model, mode: Parameters['mode'], audioTaskType: AudioTaskType = 'generate') => {
+export const assetLimit = (model: Model, mode: Parameters['mode']) => {
   if (model.kind === 'image') return model.maxReferences;
-  if (model.kind === 'audio') return audioTaskType === 'generate' ? (model.maxReferences || 1) : 0;
+  if (model.kind === 'audio') return 0;
   return mode === 'frames' || !model.maxReferences ? model.frameImages : model.maxReferences;
 };
 export const videoAssetLimit = (model: Model, mode: Parameters['mode'], audioTaskType: AudioTaskType = 'generate') => {
@@ -78,10 +78,7 @@ export function assetFitsModel(asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voi
     }
     return true;
   }
-  if (model.kind === 'audio') {
-    if (audioTaskType !== 'generate') return false;
-    if (typeof asset.size === 'number' && asset.size > (model.maxImageSizeMB || 10) * 1024 * 1024) return false;
-  }
+  if (model.kind === 'audio') return false;
   const w = asset.width, h = asset.height;
   if (!w || !h) return true;
   return model.kind === 'image' ? Math.min(w, h) > 14 && w * h <= 36000000 && w / h >= 1 / 16 && w / h <= 16 : Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= .4 && w / h <= 2.5;
@@ -192,8 +189,8 @@ export async function validateImage(file: File, model: Model, options: { pasted?
   } else {
     throw new Error('请选择 JPG、PNG、WEBP 或 GIF 图片。');
   }
-  const maxMB = model.kind === 'audio' ? (model.maxImageSizeMB || 10) : 30;
-  if (prepared.size >= maxMB * 1024 * 1024) throw new Error(`${prepared.name} 超过单张 ${maxMB}MB 的限制。`);
+  if (model.kind === 'audio') throw new Error('音频生成不支持参考图片。');
+  if (prepared.size >= 30 * 1024 * 1024) throw new Error(`${prepared.name} 超过单张 30MB 的限制。`);
   const url = URL.createObjectURL(prepared);
   try {
     const image = new Image(); image.src = url; await image.decode();

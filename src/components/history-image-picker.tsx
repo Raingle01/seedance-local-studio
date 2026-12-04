@@ -39,7 +39,7 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
   const audioMode = model.kind === 'audio';
   const effectiveMode = model.kind === 'video' && !model.maxReferences ? 'frames' : draft.parameters.mode;
   const framesMode = model.kind === 'video' && effectiveMode === 'frames';
-  const limit = assetLimit(model, effectiveMode, draft.audioParameters.taskType);
+  const limit = assetLimit(model, effectiveMode);
   const draftImages = draft.assets.filter(isImageAsset);
   const currentImageCount = draftImages.length;
   const remaining = Math.max(0, limit - currentImageCount);

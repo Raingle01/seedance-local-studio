@@ -168,16 +168,13 @@ export function Composer({ studio }: { studio: Studio }) {
   const audioCount = draft.assets.filter(isAudioAsset).length;
   const voiceCount = draft.assets.filter(isVoiceAsset).length;
   const audioSlotCount = audioCount + voiceCount;
-  const limit = assetLimit(model, p.mode, ap.taskType);
+  const limit = assetLimit(model, p.mode);
   const videoLimit = videoAssetLimit(model, p.mode, ap.taskType);
   const audioLimit = audioAssetLimit(model, ap.taskType);
   const supportsRefVideo = (videoMode && (model.maxVideoReferences || 0) > 0) || (audioMode && ap.taskType !== 'separate');
-  const supportsRefImage = imageMode || videoMode || (audioMode && ap.taskType === 'generate');
+  const supportsRefImage = imageMode || videoMode;
   const supportsRefAudio = audioMode && ap.taskType !== 'dubbing';
   const supportsVoice = audioMode && ap.taskType === 'generate';
-  // Seed Audio 1.5：参考图片与音视频/音色互斥
-  const audioImageBlocked = audioMode && ap.taskType === 'generate' && (audioSlotCount > 0 || videoCount > 0);
-  const audioMediaBlocked = audioMode && ap.taskType === 'generate' && imageCount > 0;
   const storageConfig = studio.snapshot.config.storage;
   const storageConfigured = Boolean(storageConfig ? storageConfig.configured : studio.snapshot.config.tos?.configured);
   const storageShortName = storageConfig?.provider === 'cos' ? 'COS' : storageConfig?.provider === 'oss' ? 'OSS' : 'TOS';
@@ -276,10 +273,8 @@ export function Composer({ studio }: { studio: Studio }) {
           : audioSlotCount > 0
             ? '在提示词中用 @音频1、@音频2 绑定角色音色 · 需包含具体台词（最长 6 分钟）'
             : videoCount > 0
-              ? '模型自动识别视频画面节奏，直接描述配音台词与音效即可（无需 @视频）'
-              : imageCount > 0
-                ? '模型从人物图片匹配音色 · 参考图片不能与音频或视频同时传入'
-                : '支持文生音频 / 音视频 / 图片多模态参考 · 单次最长 6 分钟 · 需包含具体台词'
+            ? '模型自动识别视频画面节奏，直接描述配音台词与音效即可（无需 @视频）'
+            : '支持文生音频、参考音频/音色与参考视频配音 · 单次最长 6 分钟 · 需包含具体台词'
       : frames
         ? `${model.frameImages === 1 ? '添加一张首帧图片' : '图片 1 为首帧，图片 2 为尾帧'}${model.forceAdaptiveFrames ? ' · 自动比例' : ''}`
         : videoCount > 0
@@ -314,17 +309,15 @@ export function Composer({ studio }: { studio: Studio }) {
           {supportsRefAudio ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button type="button" variant="outline" size="sm" id="add-audios" disabled={audioMediaBlocked} className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => audioInput.current?.click()}>
+                <Button type="button" variant="outline" size="sm" id="add-audios" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => audioInput.current?.click()}>
                   <Music />{ap.taskType === 'separate' ? '添加待分轨音频' : '添加参考音频'}
                   {audioCount ? <span className="ml-0.5 text-primary">{ap.taskType === 'separate' ? `${audioCount}/1` : `${audioSlotCount}/${audioLimit}`}</span> : null}
                 </Button>
               </TooltipTrigger>
               <TooltipContent className="max-w-72 text-xs">
-                {audioMediaBlocked
-                  ? 'Seed Audio 1.5 不支持同时传入参考图片与参考音频，请先移除参考图片。'
-                  : ap.taskType === 'separate'
-                    ? '支持 WAV / MP3，单段 2–360 秒、≤ 90MB（大文件建议配置对象存储）。'
-                    : '支持 WAV / MP3，单段 2–30 秒、≤ 15MB，音频与音色合计最多 6 段（总时长 ≤ 180 秒）。'}
+                {ap.taskType === 'separate'
+                  ? '支持 WAV / MP3，单段 2–360 秒、≤ 90MB（大文件建议配置对象存储）。'
+                  : '支持 WAV / MP3，单段 2–30 秒、≤ 15MB，音频与音色合计最多 6 段（总时长 ≤ 180 秒）。'}
               </TooltipContent>
             </Tooltip>
           ) : null}
@@ -332,29 +325,27 @@ export function Composer({ studio }: { studio: Studio }) {
           {supportsVoice ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button type="button" variant="outline" size="sm" id="add-voices" disabled={audioMediaBlocked} className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => setVoicePickerOpen(true)}>
+                <Button type="button" variant="outline" size="sm" id="add-voices" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => setVoicePickerOpen(true)}>
                   <Mic />添加音色{voiceCount ? <span className="ml-0.5 text-primary">{voiceCount}</span> : null}
                 </Button>
               </TooltipTrigger>
               <TooltipContent className="max-w-72 text-xs">
-                {audioMediaBlocked
-                  ? 'Seed Audio 1.5 不支持同时传入参考图片与音色 ID，请先移除参考图片。'
-                  : '选择豆包 2.0 预置精品音色（speaker://），或通过方舟 Files API 注册永久自有音色（file://）。'}
+                选择豆包 2.0 预置精品音色（speaker://），或通过方舟 Files API 注册永久自有音色（file://）。
               </TooltipContent>
             </Tooltip>
           ) : null}
 
           {supportsRefImage ? (
             <div className="inline-flex items-center">
-              <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" disabled={audioImageBlocked} className="h-7 gap-1.5 rounded-r-none border-r-0 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-0.5 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
-                <TooltipContent className="max-w-64 text-xs">{audioImageBlocked ? 'Seed Audio 1.5 的参考图片不能与参考音频、音色或视频同时传入，请先移除音视频素材。' : `从本机上传 JPG、PNG、WEBP、GIF，单张小于 ${audioMode ? '10MB' : '30MB'}，支持拖拽或 ${pasteShortcut} 粘贴截图。${imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}`}</TooltipContent></Tooltip>
-              <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="pick-history-images" disabled={audioImageBlocked} aria-label="从历史会话复用参考图片" className="h-7 gap-1 rounded-l-none border-border bg-secondary/40 px-2 text-[10px] text-muted-foreground shadow-none hover:text-foreground [&_svg]:size-3" onClick={() => setHistoryPickerOpen(true)}><History />历史图片{historyBadgeCount > 0 ? <span className="tabular-nums text-muted-foreground/80">{historyBadgeCount}</span> : null}</Button></TooltipTrigger>
-                <TooltipContent className="max-w-64 text-xs">{audioImageBlocked ? '参考图片不能与参考音频、音色或视频同时传入。' : '直接复用历史会话中生成或上传过的图片（默认筛选本会话，可切换全局）。'}</TooltipContent></Tooltip>
+              <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-images" className="h-7 gap-1.5 rounded-r-none border-r-0 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => fileInput.current?.click()}><ImagePlus />添加参考图{imageCount ? <span className="ml-0.5 text-primary">{imageCount}/{limit}</span> : null}</Button></TooltipTrigger>
+                <TooltipContent className="max-w-64 text-xs">从本机上传 JPG、PNG、WEBP、GIF，单张小于 30MB，支持拖拽或 {pasteShortcut} 粘贴截图。{imageMode ? '宽高大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。' : '宽高分别为 300–6000px，宽高比 0.4–2.5。'}</TooltipContent></Tooltip>
+              <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="pick-history-images" aria-label="从历史会话复用参考图片" className="h-7 gap-1 rounded-l-none border-border bg-secondary/40 px-2 text-[10px] text-muted-foreground shadow-none hover:text-foreground [&_svg]:size-3" onClick={() => setHistoryPickerOpen(true)}><History />历史图片{historyBadgeCount > 0 ? <span className="tabular-nums text-muted-foreground/80">{historyBadgeCount}</span> : null}</Button></TooltipTrigger>
+                <TooltipContent className="max-w-64 text-xs">直接复用历史会话中生成或上传过的图片（默认筛选本会话，可切换全局）。</TooltipContent></Tooltip>
             </div>
           ) : null}
 
-          {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" disabled={audioMediaBlocked} className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />{audioMode && ap.taskType === 'dubbing' ? '添加待翻配视频' : '添加参考视频'}{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || 1}</span> : null}{!storageConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
-            <TooltipContent className="max-w-72 text-xs">{audioMediaBlocked ? 'Seed Audio 1.5 不支持同时传入参考图片与参考视频，请先移除参考图片。' : storageConfigured ? `支持 MP4 / MOV，单段 ${model.kind === 'audio' ? `${model.minVideoDuration}–${model.maxVideoDuration}` : `${model.minVideoDuration}–${model.maxVideoDuration}`} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${videoLimit || 1} 段。上传后会先推送至${storageLabel}并返回访问链接。` : '需要先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
+          {supportsRefVideo ? <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="sm" id="add-videos" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={triggerVideoPicker}><Video />{audioMode && ap.taskType === 'dubbing' ? '添加待翻配视频' : '添加参考视频'}{videoCount ? <span className="ml-1 text-primary">{videoCount}/{videoLimit || 1}</span> : null}{!storageConfigured ? <span className="ml-0.5 size-1.5 rounded-full bg-amber-300/80" /> : null}</Button></TooltipTrigger>
+            <TooltipContent className="max-w-72 text-xs">{storageConfigured ? `支持 MP4 / MOV，单段 ${model.minVideoDuration}–${model.maxVideoDuration} 秒、≤ ${model.maxVideoSizeMB}MB，最多 ${videoLimit || 1} 段。上传后会先推送至${storageLabel}并返回访问链接。` : '需要先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS），点击按钮立即前往配置。'}</TooltipContent></Tooltip> : null}
 
           <Badge variant="secondary" id="model-tag" className="hidden rounded px-1.5 py-0.5 text-[8px] font-medium tracking-wider text-muted-foreground sm:inline-flex">{model.tag}</Badge>
         </CardHeader>
@@ -563,10 +554,10 @@ export function Composer({ studio }: { studio: Studio }) {
               : <>{submitLabel}<ArrowUpRight /></>}
           </Button>
         </CardFooter>
-        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95"><ImagePlus className="size-8 text-primary" /><p className="text-sm">{audioMode ? '放下 WAV / MP3 音频、参考视频或参考图片' : supportsRefVideo ? '放下参考图或参考视频，让灵感有迹可循' : '放下图片，让灵感有迹可循'}</p><p className="text-xs text-muted-foreground">{audioMode ? '自动按文件类型加入当前音频任务' : supportsRefVideo ? `最多 ${limit} 张图片、${videoLimit} 段视频` : `最多 ${limit} 张图片`}</p></div> : null}
+        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95">{audioMode ? <AudioLines className="size-8 text-primary" /> : <ImagePlus className="size-8 text-primary" />}<p className="text-sm">{audioMode ? '放下 WAV / MP3 音频或参考视频' : supportsRefVideo ? '放下参考图或参考视频，让灵感有迹可循' : '放下图片，让灵感有迹可循'}</p><p className="text-xs text-muted-foreground">{audioMode ? '自动按文件类型加入当前音频任务' : supportsRefVideo ? `最多 ${limit} 张图片、${videoLimit} 段视频` : `最多 ${limit} 张图片`}</p></div> : null}
       </Card>
     </form>
-    <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{audioMode && ap.taskType === 'dubbing' ? '上传或引用视频后点击开始翻配' : `${pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行`}</span></div>
+    <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{audioMode ? (ap.taskType === 'dubbing' ? '上传或引用视频后点击开始翻配' : 'Enter 发送 · Shift + Enter 换行') : `${pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行`}</span></div>
     <input ref={fileInput} id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden onChange={e => { if (e.target.files) studio.uploadFiles(e.target.files); e.target.value = ''; }} />
     <input ref={videoInput} id="video-input" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" multiple hidden onChange={e => { if (e.target.files) studio.uploadVideos(e.target.files); e.target.value = ''; }} />
     <input ref={audioInput} id="audio-input" type="file" accept="audio/wav,audio/mpeg,.wav,.mp3" multiple hidden onChange={e => { if (e.target.files) studio.uploadAudios(e.target.files); e.target.value = ''; }} />

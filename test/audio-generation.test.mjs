@@ -42,12 +42,9 @@ test('validateAudioGeneration 严格校验四类任务约束、互斥素材、�
   // 文生音频必填提示词
   assert.throws(() => validateAudioGeneration(audioInput({ prompt: '' }), uploads), /提示词/);
 
-  // 图片不能与音频、音色或视频同时传入
-  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-1', 'aud-0'] }), uploads), /不能与/);
-  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-1', 'voice-1'] }), uploads), /不能与/);
-  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-1', 'vid-1'] }), uploads), /不能与/);
-  // 图片超过 10MB 拒绝
-  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-big'] }), uploads), /10MB/);
+  // 音频生成不支持参考图片
+  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-1'] }), uploads), /不支持参考图片/);
+  assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['img-1', 'aud-0'] }), uploads), /不支持参考图片/);
   // 音频 + 音色合计超过 6 段拒绝
   assert.throws(() => validateAudioGeneration(audioInput({ assetIds: ['aud-0', 'aud-1', 'aud-2', 'aud-3', 'aud-4', 'aud-5', 'voice-1'] }), uploads), /6 段/);
   // TAV2A（1 视频 + 5 音频 + 1 音色）合法

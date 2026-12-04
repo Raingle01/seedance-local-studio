@@ -106,7 +106,6 @@ export function AudioRunCard({ run, onReuse, onReferenceAudio, onReferenceVideo 
 
   const hasAudioInput = run.assets.some(a => isAudioAsset(a) || isVoiceAsset(a));
   const hasVideoInput = run.assets.some(isVideoAsset);
-  const hasImageInput = run.assets.some(a => !isAudioAsset(a) && !isVoiceAsset(a) && !isVideoAsset(a));
   const taskBadge = p.taskType === 'separate'
     ? '音频分轨'
     : p.taskType === 'dubbing'
@@ -117,9 +116,7 @@ export function AudioRunCard({ run, onReuse, onReferenceAudio, onReferenceVideo 
           ? '视频参考'
           : hasAudioInput
             ? '音频参考'
-            : hasImageInput
-              ? '图片参考'
-              : '文生音频';
+            : '文生音频';
 
   const paramBadges: string[] = [
     taskBadge,
