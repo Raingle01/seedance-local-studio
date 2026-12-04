@@ -35,21 +35,51 @@ export function png(width = 400, height = 400, alpha = false) {
   }
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
 }
-export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), imageDelay = 40, videoPostDelay = 0, imageTimeout = 300000, veBin = '' } = {}) {
+export function wav(durationSec = 3, sampleRate = 8000) {
+  const numSamples = Math.max(16, Math.round(durationSec * sampleRate));
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+export function mp3(extraBytes = 512) {
+  return Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00', 'binary'), Buffer.alloc(extraBytes, 0x55)]);
+}
+export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), audio = wav(1), imageDelay = 40, audioDelay = 40, videoPostDelay = 0, imageTimeout = 300000, audioTimeout = 900000, veBin = '' } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'seedance-test-'));
   const calls = [];
   const deleteCalls = [];
+  const fileCalls = [];
   const tasks = new Map();
+  const files = new Map();
   let mediaDownloads = 0;
   let imageDownloads = 0;
+  let audioDownloads = 0;
   let imageAborts = 0;
+  let audioAborts = 0;
   let videoPostAborts = 0;
   let brokenImageDownload = false;
+  let brokenAudioDownload = false;
   let expiredVideoUrl = false;
   let rejectDelete = false;
   let imagePolls = 0;
   let hold = false;
   let url;
+  const sampleSrt = '1\n00:00:00,000 --> 00:00:02,500\n欢迎体验 Seed Audio 1.5\n';
+  const sampleSourceSrt = '1\n00:00:00,000 --> 00:00:02,500\nWelcome to Seed Audio 1.5\n';
+  const sampleJsonl = '{"text":"欢迎体验 Seed Audio 1.5","start_ms":0,"end_ms":2500}\n';
   const currentTaskStatus = task => {
     if (task.cancelled) return 'cancelled';
     if (typeof hold === 'string') return hold;
@@ -63,6 +93,51 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
       mediaDownloads++; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(video); return;
     }
     if (req.url === '/fixture.png') { imageDownloads++; res.writeHead(brokenImageDownload ? 503 : 200, { 'Content-Type': 'image/png' }); res.end(brokenImageDownload ? 'temporarily unavailable' : image); return; }
+    if (req.url?.startsWith('/fixture-audio') || req.url === '/fixture.wav') {
+      audioDownloads++;
+      res.writeHead(brokenAudioDownload ? 503 : 200, { 'Content-Type': 'audio/wav', 'Content-Length': brokenAudioDownload ? 23 : audio.length });
+      res.end(brokenAudioDownload ? 'temporarily unavailable' : audio);
+      return;
+    }
+    if (req.url === '/fixture.srt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(sampleSrt); return; }
+    if (req.url === '/fixture-source.srt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(sampleSourceSrt); return; }
+    if (req.url === '/fixture.jsonl') { res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' }); res.end(sampleJsonl); return; }
+    if (req.url === '/api/v3/files' && req.method === 'POST') {
+      const chunks = []; for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const id = `file-v-test-${files.size + 1}`;
+      const purposeMatch = raw.match(/name="purpose"\r\n\r\n([^\r\n]+)/);
+      const modelMatch = raw.match(/name="model"\r\n\r\n([^\r\n]+)/);
+      const descMatch = raw.match(/name="description"\r\n\r\n([^\r\n]+)/);
+      const filenameMatch = raw.match(/filename="([^"]+)"/);
+      const record = {
+        object: 'file',
+        id,
+        purpose: purposeMatch?.[1] || 'voice',
+        model: modelMatch?.[1] || 'doubao-seed-audio-1-5-261128',
+        description: descMatch?.[1] || '',
+        filename: filenameMatch?.[1] || 'voice.wav',
+        bytes: Buffer.concat(chunks).length,
+        mime_type: 'audio/wav',
+        created_at: Math.floor(Date.now() / 1000),
+        expire_at: -1,
+        status: 'active',
+      };
+      files.set(id, record);
+      fileCalls.push({ method: 'POST', path: req.url, authorization: req.headers.authorization, record });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(record));
+      return;
+    }
+    const fileDeleteMatch = req.url?.match(/^\/api\/v3\/files\/([a-zA-Z0-9._-]+)$/);
+    if (fileDeleteMatch && req.method === 'DELETE') {
+      const id = fileDeleteMatch[1];
+      fileCalls.push({ method: 'DELETE', path: req.url, authorization: req.headers.authorization, id });
+      files.delete(id);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id, deleted: true }));
+      return;
+    }
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'POST') {
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
@@ -71,6 +146,53 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
       calls.push({ body, path: req.url, authorization: req.headers.authorization });
       if (prompt.includes('[reject]')) { res.writeHead(400); res.end(JSON.stringify({ error: { code: 'InvalidParameter', message: '参考参数不合法' } })); return; }
       if (prompt.includes('[uncertain]')) { req.socket.destroy(); return; }
+      if (req.url === '/api/v3/contents/generations') {
+        let finished = false;
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { finished = true; resolve(); }, audioDelay);
+          res.once('close', () => { clearTimeout(timer); if (!finished) audioAborts++; resolve(); });
+        });
+        if (res.destroyed || !finished) return;
+        if (prompt.includes('[fail]')) { res.end(JSON.stringify({ error: { code: 'AudioGenerationFailed', message: '测试：音频生成失败' } })); return; }
+        const isSeparate = body.content?.some(c => c.role === 'separate_audio');
+        const isDubbing = body.content?.some(c => c.role === 'dubbing_video');
+        const include = Array.isArray(body.include) ? body.include : [];
+        const hasCustomSub = Boolean(body.dubbing_config?.custom_subtitle);
+        const audios = isSeparate
+          ? [
+            { url: `${url}/fixture-audio-1.wav`, type: 'speaker', description: '人声对白' },
+            { url: `${url}/fixture-audio-2.wav`, type: 'bgm', description: '背景音乐' },
+            { url: `${url}/fixture-audio-3.wav`, type: 'sfx', description: '环境音效' },
+          ]
+          : [{ url: `${url}/fixture.wav` }];
+        const subtitles = [];
+        if (!isSeparate && !hasCustomSub) {
+          if (include.includes('subtitles.srt')) subtitles.push({ format: 'srt', url: `${url}/fixture.srt` });
+          if (include.includes('subtitles.jsonl')) subtitles.push({ format: 'jsonl', url: `${url}/fixture.jsonl` });
+        }
+        const subtitles_source = [];
+        if (isDubbing && !hasCustomSub) {
+          if (include.includes('subtitles_source.srt')) subtitles_source.push({ format: 'srt', url: `${url}/fixture-source.srt` });
+          if (include.includes('subtitles_source.jsonl')) subtitles_source.push({ format: 'jsonl', url: `${url}/fixture.jsonl` });
+        }
+        const content = {
+          audios,
+          ...(include.includes('video_url') ? { video_url: `${url}/fixture.mp4` } : {}),
+          ...(subtitles.length ? { subtitles } : {}),
+          ...(subtitles_source.length ? { subtitles_source } : {}),
+        };
+        res.end(JSON.stringify({
+          id: `cga-test-${calls.length}`,
+          model: body.model,
+          created: Math.floor(Date.now() / 1000),
+          output_format: body.output_format || 'wav',
+          audio_config: body.audio_config || { sample_rate: 44100 },
+          ...(body.dubbing_config ? { dubbing_config: { target_language: body.dubbing_config.target_language } } : {}),
+          content,
+          usage: { duration_ms: isSeparate ? 15000 : 5000, final_duration_ms: isSeparate ? 15000 : 5200 },
+        }));
+        return;
+      }
       if (req.url === '/api/v3/images/generations') {
         let finished = false;
         await new Promise(resolve => {
@@ -120,21 +242,24 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     res.end(JSON.stringify({ id, status, ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：内容生成失败' } } : {}), ...(status === 'succeeded' ? { content: { video_url: `${url}/fixture.mp4` }, duration: task.body.duration === -1 ? 7 : task.body.duration, ratio: task.body.ratio === 'adaptive' ? '1:1' : task.body.ratio, resolution: task.body.resolution, usage: { total_tokens: 12345 } } : {}) }));
   });
   url = await listen(upstream);
-  let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, veBin });
+  let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, audioTimeout, veBin });
   let base = await listen(app.server, port);
   return {
-    dataDir, calls, deleteCalls, tasks,
+    dataDir, calls, deleteCalls, fileCalls, tasks, files,
     get base() { return base; },
     get mediaDownloads() { return mediaDownloads; },
     get imageDownloads() { return imageDownloads; },
+    get audioDownloads() { return audioDownloads; },
     get imageAborts() { return imageAborts; },
+    get audioAborts() { return audioAborts; },
     get videoPostAborts() { return videoPostAborts; },
     get imagePolls() { return imagePolls; },
     failImageDownload(value) { brokenImageDownload = value; },
+    failAudioDownload(value) { brokenAudioDownload = value; },
     expireVideoUrl(value) { expiredVideoUrl = value; },
     rejectDelete(value) { rejectDelete = value; },
     hold(value) { hold = value; },
-    async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, veBin }); base = await listen(app.server, port); },
+    async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, audioTimeout, veBin }); base = await listen(app.server, port); },
     async close() { await app.close(); await new Promise(resolve => { upstream.close(resolve); upstream.closeIdleConnections(); }); if (!keepData) await rm(dataDir, { recursive: true, force: true }); },
   };
 }

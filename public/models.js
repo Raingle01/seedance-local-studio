@@ -46,10 +46,98 @@ export const OSS_REGIONS = [
 export const IMAGE_MODELS = [
   { id: 'doubao-seedream-5-5-261028', name: 'Seedream 5.5', kind: /** @type {'image'} */ ('image'), tag: 'IMAGE', description: '细腻画面、多图融合与连续编辑，支持原生透明 PNG', resolutions: ['1K', '1.5K', '2K'], maxReferences: 10 },
 ];
-export const ALL_MODELS = [...MODELS, ...IMAGE_MODELS];
+// Seed Audio 1.5 模型能力表（来源：火山方舟 Seed-Audio 1.5 教程与音频生成 API 文档）
+export const AUDIO_MODELS = [
+  {
+    id: 'doubao-seed-audio-1-5-261128',
+    name: 'Seed Audio 1.5',
+    kind: /** @type {'audio'} */ ('audio'),
+    tag: 'AUDIO',
+    description: '多模态音频生成、人声/音效/配乐分轨与 30 语种视频翻配，单次最长 6 分钟',
+    maxReferences: 1,
+    maxImageSizeMB: 10,
+    maxAudioReferences: 6,
+    maxAudioSizeMB: 15,
+    maxSeparateAudioSizeMB: 90,
+    minAudioDuration: 2,
+    maxAudioDuration: 30,
+    maxTotalAudioDuration: 180,
+    maxSeparateAudioDuration: 360,
+    maxVideoReferences: 1,
+    maxVideoSizeMB: 200,
+    minVideoDuration: 4,
+    maxVideoDuration: 360,
+    outputFormats: /** @type {const} */ (['wav', 'mp3', 'pcm', 'ogg_opus']),
+    sampleRates: /** @type {const} */ ([8000, 16000, 24000, 32000, 44100, 48000]),
+  },
+];
+export const ALL_MODELS = [...MODELS, ...IMAGE_MODELS, ...AUDIO_MODELS];
 export const DEFAULT_MODEL = MODELS[0].id;
 export const DEFAULT_IMAGE_MODEL = IMAGE_MODELS[0].id;
+export const DEFAULT_AUDIO_MODEL = AUDIO_MODELS[0].id;
 export function getModel(id) { return ALL_MODELS.find(model => model.id === id); }
+
+// Seed Audio 1.5 视频翻配支持的 30 个目标语种（源视频支持中文 / 英文）
+export const DUBBING_LANGUAGES = [
+  { code: 'zh', label: '中文' },
+  { code: 'en', label: '英语' },
+  { code: 'ja', label: '日语' },
+  { code: 'ko', label: '韩语' },
+  { code: 'de', label: '德语' },
+  { code: 'fr', label: '法语' },
+  { code: 'es-ES', label: '西班牙语（西班牙）' },
+  { code: 'es-MX', label: '西班牙语（墨西哥）' },
+  { code: 'pt-BR', label: '葡萄牙语（巴西）' },
+  { code: 'pt-PT', label: '葡萄牙语（葡萄牙）' },
+  { code: 'it', label: '意大利语' },
+  { code: 'ru', label: '俄语' },
+  { code: 'ar', label: '阿拉伯语' },
+  { code: 'th', label: '泰语' },
+  { code: 'vi', label: '越南语' },
+  { code: 'id', label: '印度尼西亚语' },
+  { code: 'ms', label: '马来语' },
+  { code: 'fil', label: '菲律宾语' },
+  { code: 'hi', label: '印地语' },
+  { code: 'tr', label: '土耳其语' },
+  { code: 'nl', label: '荷兰语' },
+  { code: 'pl', label: '波兰语' },
+  { code: 'sv', label: '瑞典语' },
+  { code: 'fi', label: '芬兰语' },
+  { code: 'da', label: '丹麦语' },
+  { code: 'no', label: '挪威语' },
+  { code: 'cs', label: '捷克语' },
+  { code: 'hu', label: '匈牙利语' },
+  { code: 'el', label: '希腊语' },
+  { code: 'ro', label: '罗马尼亚语' },
+];
+
+// 豆包语音合成模型 2.0 精选预置音色（使用 speaker:// 前缀引用）
+export const PRESET_VOICES = [
+  { id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0', category: '通用 / 多语种', description: '自然清亮女声，支持中英日等多语种' },
+  { id: 'zh_female_xiaohe_uranus_bigtts', name: '小何 2.0', category: '通用 / 多语种', description: '亲和自然女声，适合旁白与对话' },
+  { id: 'zh_male_m191_uranus_bigtts', name: '云舟 2.0', category: '通用 / 多语种', description: '稳重清晰男声，适合解说与讲述' },
+  { id: 'zh_male_taocheng_uranus_bigtts', name: '小天 2.0', category: '通用 / 多语种', description: '阳光自然男声，表现力丰富' },
+  { id: 'zh_female_tianmeitaozi_uranus_bigtts', name: '甜美桃子 2.0', category: '通用场景', description: '甜美温柔女声，适合广告与轻故事' },
+  { id: 'zh_female_cancan_uranus_bigtts', name: '知性灿灿 2.0', category: '角色扮演', description: '知性沉稳女声，适合广播剧与有声书' },
+  { id: 'zh_female_qingxinnvsheng_uranus_bigtts', name: '清新女声 2.0', category: '通用场景', description: '清新明快女声，吐字清晰' },
+  { id: 'zh_female_sophie_uranus_bigtts', name: '魅力苏菲 2.0', category: '通用场景', description: '大气优雅女声，适合品牌广告' },
+  { id: 'zh_female_wenroumama_uranus_bigtts', name: '温柔妈妈 2.0', category: '通用场景', description: '温暖亲切成熟女声，适合家庭与绘本' },
+  { id: 'zh_male_liufei_uranus_bigtts', name: '刘飞 2.0', category: '通用场景', description: '干练自然男声，适合播客与对谈' },
+  { id: 'zh_male_ruyayichen_uranus_bigtts', name: '儒雅逸辰 2.0', category: '视频配音', description: '温润磁性男声，适合短剧与旁白' },
+  { id: 'zh_male_jieshuoxiaoming_uranus_bigtts', name: '解说小明 2.0', category: '视频配音', description: '节奏明快男声，适合影视与科普解说' },
+  { id: 'zh_male_shaonianzixin_uranus_bigtts', name: '少年梓辛 2.0', category: '通用场景', description: '清澈少年男声，适合动漫与青春角色' },
+  { id: 'en_male_tim_uranus_bigtts', name: 'Tim', category: '外语音色', description: '美式英语男声，自然流畅' },
+  { id: 'en_female_dacey_uranus_bigtts', name: 'Dacey', category: '外语音色', description: '美式英语女声，清晰温暖' },
+  { id: 'en_female_stokie_uranus_bigtts', name: 'Stokie', category: '外语音色', description: '美式英语女声，富有表现力' },
+];
+
+// 音频分轨输出音轨类型说明
+export const AUDIO_TRACK_TYPES = {
+  speaker: '人声',
+  sfx: '音效',
+  bgm: '背景音乐',
+  composite: '复合轨',
+};
 
 // Seedream 5.5's documented pixel presets. Explicit ratios use size=WxH;
 // automatic composition sends only the resolution tier (e.g. size=2K).

@@ -14,7 +14,7 @@ import {
   type HistoryImageScope,
   type HistoryImageSourceFilter,
 } from '@/lib/history-images';
-import { assetLimit, isVideoAsset } from '@/lib/studio';
+import { assetLimit, isImageAsset } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
 
@@ -36,10 +36,11 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
   const { snapshot, activeId, draft, model } = studio;
   const hasActiveConversation = Boolean(activeId);
   const imageMode = model.kind === 'image';
-  const effectiveMode = !imageMode && !model.maxReferences ? 'frames' : draft.parameters.mode;
-  const framesMode = !imageMode && effectiveMode === 'frames';
-  const limit = assetLimit(model, effectiveMode);
-  const draftImages = draft.assets.filter(asset => !isVideoAsset(asset));
+  const audioMode = model.kind === 'audio';
+  const effectiveMode = model.kind === 'video' && !model.maxReferences ? 'frames' : draft.parameters.mode;
+  const framesMode = model.kind === 'video' && effectiveMode === 'frames';
+  const limit = assetLimit(model, effectiveMode, draft.audioParameters.taskType);
+  const draftImages = draft.assets.filter(isImageAsset);
   const currentImageCount = draftImages.length;
   const remaining = Math.max(0, limit - currentImageCount);
   const alreadyInDraftIds = useMemo(() => new Set(draftImages.map(asset => asset.id)), [draftImages]);
@@ -157,7 +158,7 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
     requestAnimationFrame(() => onUploadLocal());
   }
 
-  const modeBadgeLabel = imageMode ? '生图参考图' : framesMode ? (model.frameImages === 1 ? '视频首帧' : '视频首尾帧') : '视频参考图';
+  const modeBadgeLabel = imageMode ? '生图参考图' : audioMode ? '音频参考图' : framesMode ? (model.frameImages === 1 ? '视频首帧' : '视频首尾帧') : '视频参考图';
 
   return <>
     <Dialog open={open} onOpenChange={value => { if (!submitting) onOpenChange(value); }}>

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { imageSize } from 'image-size';
-import { MODELS, ALL_MODELS, IMAGE_MODELS, IMAGE_SIZES, DEFAULT_MODEL, getModel } from '../public/models.js';
+import { MODELS, ALL_MODELS, IMAGE_MODELS, AUDIO_MODELS, IMAGE_SIZES, DEFAULT_MODEL, DEFAULT_AUDIO_MODEL, DUBBING_LANGUAGES, getModel } from '../public/models.js';
 import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrlAsync, testTosConnection } from './tos.mjs';
 import { defaultCosEndpoint, isCosConfigured, normalizeCosConfig, putFileToCos, resolveCosAccessUrl, testCosConnection } from './cos.mjs';
 import { defaultOssEndpoint, isOssConfigured, normalizeOssConfig, normalizeOssRegion, putFileToOss, resolveOssAccessUrl, testOssConnection } from './oss.mjs';
@@ -20,8 +20,33 @@ const ACTIVE = new Set(['submitting', 'queued', 'running']);
 const REMOTE_STATES = new Set(['queued', 'running', 'succeeded', 'failed', 'expired', 'cancelled']);
 const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
 const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov' };
+const AUDIO_UPLOAD_TYPES = { 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3' };
+const AUDIO_OUTPUT_FORMATS = new Set(['wav', 'mp3', 'pcm', 'ogg_opus']);
+const AUDIO_OUTPUT_EXT = { wav: 'wav', mp3: 'mp3', pcm: 'pcm', ogg_opus: 'ogg' };
+const AUDIO_SAMPLE_RATES = new Set([8000, 16000, 24000, 32000, 44100, 48000]);
+const AUDIO_TASK_TYPES = new Set(['generate', 'separate', 'dubbing']);
+const DIALOGUE_ENHANCEMENTS = new Set(['off', 'low', 'medium', 'high']);
+const DUBBING_LANGUAGE_CODES = new Set(DUBBING_LANGUAGES.map(item => item.code));
 const OMNI_TASK_TYPES = new Set(['reference', 'edit', 'extend', 'auto']);
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.jpg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.pcm': 'application/octet-stream',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.srt': 'text/plain; charset=utf-8',
+  '.jsonl': 'application/x-ndjson; charset=utf-8',
+};
 
 class AppError extends Error {
   constructor(status, message, code = '') { super(message); this.status = status; this.code = code; }
@@ -70,6 +95,16 @@ function detectedVideo(bytes) {
   if (bytes.length < 12) return false;
   const boxType = bytes.toString('ascii', 4, 8);
   return ['ftyp', 'moov', 'wide', 'mdat', 'free', 'skip', 'pnot'].includes(boxType);
+}
+// 校验 WAV / MP3 音频文件头魔数。
+function detectedAudio(bytes) {
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE') return 'audio/wav';
+  if (bytes.length >= 3 && bytes.toString('ascii', 0, 3) === 'ID3') return 'audio/mpeg';
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'audio/mpeg';
+  return null;
+}
+function isValidVoiceUri(uri) {
+  return typeof uri === 'string' && /^(speaker|file):\/\/[a-zA-Z0-9._-]{1,160}$/.test(uri);
 }
 // 检查历史视频的方舟临时链接是否仍在有效期内且可访问（距过期保留至少 30 分钟安全余量）。
 function parseSignedUrlExpiryMs(rawUrl) {
@@ -337,7 +372,7 @@ export function validateImageGeneration(input, uploads, spec = IMAGE_MODELS[0]) 
   assert(Array.isArray(ids) && ids.length <= spec.maxReferences && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${spec.maxReferences} 张参考图片。`);
   const assets = ids.map(id => uploads.find(item => item.id === id));
   assert(assets.every(Boolean), '部分参考图片不存在，请重新上传。');
-  assert(assets.every(item => item.kind !== 'video'), '图片生成不支持参考视频，请先移除参考视频。');
+  assert(assets.every(item => !item.kind || item.kind === 'image'), '图片生成仅支持参考图片，请先移除视频、音频或音色素材。');
   validateAssetDimensions(assets, true);
   const p = input.parameters ?? {};
   assert(p && typeof p === 'object' && !Array.isArray(p), '生成参数格式不正确。');
@@ -363,7 +398,8 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   assert(Array.isArray(ids) && ids.length <= maxImages + maxVideos && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${maxImages + maxVideos} 个参考素材。`);
   const assets = ids.map(id => uploads.find(item => item.id === id));
   assert(assets.every(Boolean), '部分参考素材不存在，请重新上传。');
-  const imageAssets = assets.filter(asset => asset.kind !== 'video');
+  assert(assets.every(item => !item.kind || item.kind === 'image' || item.kind === 'video'), '视频生成仅支持参考图片和参考视频，请先移除音频或音色素材。');
+  const imageAssets = assets.filter(asset => !asset.kind || asset.kind === 'image');
   const videoAssets = assets.filter(asset => asset.kind === 'video');
   validateAssetDimensions(imageAssets);
   assert(prompt || assets.length, '请输入提示词或添加参考素材。');
@@ -425,12 +461,195 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   };
 }
 
-export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000 } = {}) {
-  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images')]) await mkdir(dir, { recursive: true, mode: 0o700 });
+// 校验 Seed Audio 1.5 四类任务（文生音频 / 多模态参考生音频 / 音频分轨 / 视频翻配）的参数与素材约束。
+export function validateAudioGeneration(input, uploads, spec = AUDIO_MODELS[0], { allowHttpUrl = false } = {}) {
+  const p = input.parameters ?? {};
+  assert(p && typeof p === 'object' && !Array.isArray(p), '音频生成参数格式不正确。');
+  const taskType = p.taskType ?? 'generate';
+  assert(AUDIO_TASK_TYPES.has(taskType), '音频任务类型仅支持音频生成（generate）、音频分轨（separate）或视频翻配（dubbing）。');
+  const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+  assert(prompt.length <= 10000, '提示词过长，请控制在 10,000 个字符以内。');
+  if (taskType === 'dubbing') {
+    assert(!prompt, '视频翻配任务不支持传入文本提示词，请清空提示词。');
+  } else {
+    assert(prompt.length > 0, taskType === 'separate' ? '音频分轨需要填写拆分要求提示词。' : '音频生成需要填写包含具体台词的提示词（暂不支持纯音乐）。');
+  }
+
+  const ids = input.assetIds ?? [];
+  assert(Array.isArray(ids) && ids.length <= 8 && ids.every(id => typeof id === 'string'), '参考素材列表格式不正确。');
+  const assets = ids.map(id => uploads.find(item => item.id === id));
+  assert(assets.every(Boolean), '部分参考素材不存在，请重新上传。');
+  const imageAssets = assets.filter(asset => !asset.kind || asset.kind === 'image');
+  const videoAssets = assets.filter(asset => asset.kind === 'video');
+  const audioAssets = assets.filter(asset => asset.kind === 'audio');
+  const voiceAssets = assets.filter(asset => asset.kind === 'voice');
+  for (const voice of voiceAssets) {
+    assert(isValidVoiceUri(voice.voiceUri), '参考音色 ID 格式无效，请使用 speaker:// 或 file:// 前缀。');
+  }
+
+  const validateAudioVideoAsset = asset => {
+    const validUrl = typeof asset.remoteUrl === 'string' && (/^https:\/\//i.test(asset.remoteUrl) || /^tos:\/\//i.test(asset.remoteUrl) || (allowHttpUrl && /^http:\/\//i.test(asset.remoteUrl)));
+    assert(validUrl, '视频素材缺少有效的公网 HTTPS 或 TOS 访问链接，请重新上传。');
+    const maxVideoBytes = (spec.maxVideoSizeMB || 200) * MB;
+    if (!/^tos:\/\//i.test(asset.remoteUrl)) {
+      assert(asset.size <= maxVideoBytes, `${spec.name} 单个视频文件不能超过 ${spec.maxVideoSizeMB || 200}MB。`);
+    }
+    if (typeof asset.duration === 'number' && Number.isFinite(asset.duration)) {
+      assert(asset.duration >= (spec.minVideoDuration || 4) && asset.duration <= (spec.maxVideoDuration || 360), `${spec.name} 视频时长需在 ${spec.minVideoDuration || 4}–${spec.maxVideoDuration || 360} 秒之间。`);
+    }
+    if (asset.width && asset.height) {
+      const w = asset.width, h = asset.height;
+      const ratio = w / h, pixels = w * h;
+      assert(Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && ratio >= 0.4 && ratio <= 2.5 && pixels >= 172800 && pixels <= 2086876,
+        `${spec.name} 视频尺寸需为 300–6000px、宽高比 0.4–2.5、总像素 172,800–2,086,876。`);
+    }
+  };
+
+  if (taskType === 'generate') {
+    assert(imageAssets.length <= (spec.maxReferences || 1), `${spec.name} 最多支持 ${spec.maxReferences || 1} 张参考图片。`);
+    assert(videoAssets.length <= (spec.maxVideoReferences || 1), `${spec.name} 最多支持 ${spec.maxVideoReferences || 1} 段参考视频。`);
+    assert(audioAssets.length + voiceAssets.length <= (spec.maxAudioReferences || 6), `${spec.name} 最多支持 ${spec.maxAudioReferences || 6} 段参考音频（含预置/注册音色）。`);
+    assert(!(imageAssets.length > 0 && (videoAssets.length > 0 || audioAssets.length > 0 || voiceAssets.length > 0)), '参考图片不能与参考音频、音色或参考视频同时传入。');
+    if (imageAssets.length > 0) {
+      const maxImageBytes = (spec.maxImageSizeMB || 10) * MB;
+      for (const img of imageAssets) assert(img.size <= maxImageBytes, `${spec.name} 单张参考图片不能超过 ${spec.maxImageSizeMB || 10}MB。`);
+      validateAssetDimensions(imageAssets, false);
+    }
+    for (const vid of videoAssets) validateAudioVideoAsset(vid);
+    const maxAudioBytes = (spec.maxAudioSizeMB || 15) * MB;
+    let totalAudioDuration = 0;
+    for (const audio of audioAssets) {
+      assert(audio.size <= maxAudioBytes, `${spec.name} 单段参考音频不能超过 ${spec.maxAudioSizeMB || 15}MB。`);
+      if (typeof audio.duration === 'number' && Number.isFinite(audio.duration)) {
+        assert(audio.duration >= (spec.minAudioDuration || 2) && audio.duration <= (spec.maxAudioDuration || 30), `${spec.name} 单段参考音频时长需在 ${spec.minAudioDuration || 2}–${spec.maxAudioDuration || 30} 秒之间。`);
+        totalAudioDuration += audio.duration;
+      }
+    }
+    assert(totalAudioDuration <= (spec.maxTotalAudioDuration || 180) + 0.2, `${spec.name} 参考音频总时长不能超过 ${spec.maxTotalAudioDuration || 180} 秒。`);
+  } else if (taskType === 'separate') {
+    assert(imageAssets.length === 0 && videoAssets.length === 0 && voiceAssets.length === 0, '音频分轨仅支持输入 1 段待分轨音频，不支持图片、视频或音色 ID。');
+    assert(audioAssets.length === 1, '音频分轨需要上传 1 段待分轨音频（WAV / MP3）。');
+    const audio = audioAssets[0];
+    const maxSeparateBytes = (spec.maxSeparateAudioSizeMB || 90) * MB;
+    assert(audio.size <= maxSeparateBytes, `音频分轨单段音频不能超过 ${spec.maxSeparateAudioSizeMB || 90}MB。`);
+    if (typeof audio.duration === 'number' && Number.isFinite(audio.duration)) {
+      assert(audio.duration >= (spec.minAudioDuration || 2) && audio.duration <= (spec.maxSeparateAudioDuration || 360), `音频分轨输入时长需在 ${spec.minAudioDuration || 2}–${spec.maxSeparateAudioDuration || 360} 秒之间。`);
+    }
+  } else if (taskType === 'dubbing') {
+    assert(imageAssets.length === 0 && audioAssets.length === 0 && voiceAssets.length === 0, '视频翻配仅支持输入 1 段待翻配视频，不支持图片、音频或音色。');
+    assert(videoAssets.length === 1, '视频翻配需要上传或引用 1 段待翻配视频（MP4 / MOV）。');
+    validateAudioVideoAsset(videoAssets[0]);
+  }
+
+  const output_format = p.output_format ?? 'wav';
+  assert(AUDIO_OUTPUT_FORMATS.has(output_format), '输出音频格式仅支持 wav、mp3、pcm 或 ogg_opus。');
+  const defaultSampleRate = output_format === 'ogg_opus' ? 48000 : 44100;
+  const sample_rate = p.sample_rate ?? defaultSampleRate;
+  if (output_format === 'ogg_opus') {
+    assert(sample_rate === 48000, 'ogg_opus 格式仅支持 48000 Hz 采样率。');
+  } else {
+    assert(AUDIO_SAMPLE_RATES.has(sample_rate), '采样率仅支持 8000、16000、24000、32000、44100 或 48000 Hz。');
+  }
+
+  const speech_rate = p.speech_rate ?? 0;
+  const loudness_rate = p.loudness_rate ?? 0;
+  const pitch_rate = p.pitch_rate ?? 0;
+  assert(Number.isInteger(speech_rate) && speech_rate >= -50 && speech_rate <= 100, '语速 speech_rate 应为 -50 到 100 之间的整数。');
+  assert(Number.isInteger(loudness_rate) && loudness_rate >= -50 && loudness_rate <= 100, '音量 loudness_rate 应为 -50 到 100 之间的整数。');
+  assert(Number.isInteger(pitch_rate) && pitch_rate >= -12 && pitch_rate <= 12, '音调 pitch_rate 应为 -12 到 12 之间的整数。');
+  if (taskType !== 'generate') {
+    assert(speech_rate === 0 && loudness_rate === 0 && pitch_rate === 0, '音频分轨与视频翻配任务不支持调节语速、音量或音调。');
+  }
+
+  for (const flag of ['include_video', 'include_subtitles_srt', 'include_subtitles_jsonl', 'include_subtitles_source_srt', 'include_subtitles_source_jsonl', 'watermark']) {
+    assert(p[flag] === undefined || typeof p[flag] === 'boolean', `${flag} 必须是布尔值。`);
+  }
+  const hasVideo = videoAssets.length > 0;
+  const include_video = p.include_video ?? (taskType === 'dubbing');
+  const include_subtitles_srt = p.include_subtitles_srt ?? false;
+  const include_subtitles_jsonl = p.include_subtitles_jsonl ?? false;
+  const include_subtitles_source_srt = p.include_subtitles_source_srt ?? false;
+  const include_subtitles_source_jsonl = p.include_subtitles_source_jsonl ?? false;
+  const watermark = p.watermark ?? false;
+
+  if (include_video) {
+    assert(taskType === 'dubbing' || (taskType === 'generate' && hasVideo), '仅包含参考视频的音频生成或视频翻配任务支持输出成品视频。');
+  }
+  if (taskType === 'generate' && hasVideo && include_video) {
+    assert(speech_rate === 0, '输出成品视频时不支持调整语速（speech_rate），否则会导致音画不同步。');
+  }
+  if (taskType === 'separate') {
+    assert(!include_subtitles_srt && !include_subtitles_jsonl && !include_subtitles_source_srt && !include_subtitles_source_jsonl && !include_video, '音频分轨任务不支持输出字幕或视频产物。');
+  }
+  if (taskType !== 'dubbing') {
+    assert(!include_subtitles_source_srt && !include_subtitles_source_jsonl, '仅视频翻配任务支持输出源语言字幕。');
+  }
+
+  const target_language = taskType === 'dubbing' ? (typeof p.target_language === 'string' ? p.target_language.trim() : '') : (typeof p.target_language === 'string' && DUBBING_LANGUAGE_CODES.has(p.target_language) ? p.target_language : 'en');
+  const dialogue_enhancement = p.dialogue_enhancement ?? 'off';
+  assert(DIALOGUE_ENHANCEMENTS.has(dialogue_enhancement), '人声增强档位仅支持 off、low、medium 或 high。');
+  let glossaries = [];
+  let custom_subtitle_url = '';
+  if (taskType === 'dubbing') {
+    assert(DUBBING_LANGUAGE_CODES.has(target_language), '请选择视频翻配支持的目标语言。');
+    const rawGlossaries = p.glossaries ?? [];
+    assert(Array.isArray(rawGlossaries) && rawGlossaries.length <= 20, '术语词或热词列表最多支持 20 个词对。');
+    glossaries = rawGlossaries
+      .map(item => {
+        assert(item && typeof item === 'object' && !Array.isArray(item), '术语词条目格式不正确。');
+        const source = typeof item.source === 'string' ? item.source.trim() : '';
+        const target = typeof item.target === 'string' ? item.target.trim() : '';
+        if (!source && !target) return null;
+        assert(source.length > 0 && source.length <= 50, '术语词 / 热词的源词长度需为 1–50 个字符。');
+        assert(target.length <= 50, '术语词的目标译法长度不能超过 50 个字符。');
+        return target ? { source, target } : { source };
+      })
+      .filter(Boolean);
+    custom_subtitle_url = typeof p.custom_subtitle_url === 'string' ? p.custom_subtitle_url.trim() : '';
+    if (custom_subtitle_url) {
+      const validSubUrl = /^https:\/\//i.test(custom_subtitle_url) || /^tos:\/\//i.test(custom_subtitle_url) || (allowHttpUrl && /^http:\/\//i.test(custom_subtitle_url));
+      assert(validSubUrl, '外部 SRT 字幕地址需为公网 HTTPS URL 或 tos:// URI。');
+    }
+    assert(!(glossaries.length > 0 && custom_subtitle_url), '外部字幕（custom_subtitle）与术语词/热词（glossaries）互斥，不能同时配置。');
+  }
+
+  // 校验通过 Base64 内联提交的本地图片/音频总请求体不超过方舟 128MB 上限。
+  const inlineBase64Bytes = assets
+    .filter(asset => (asset.kind === 'audio' && !asset.remoteUrl) || (!asset.kind || asset.kind === 'image'))
+    .reduce((sum, asset) => sum + Math.ceil((asset.size || 0) / 3) * 4, 0);
+  assert(inlineBase64Bytes + Buffer.byteLength(prompt) + 16384 < 124 * MB, '参考素材 Base64 编码后超过方舟 128MB 请求体上限，请配置对象存储或减小素材体积。');
+
+  return {
+    prompt,
+    assets,
+    parameters: {
+      taskType,
+      output_format,
+      sample_rate,
+      speech_rate: taskType === 'generate' ? speech_rate : 0,
+      loudness_rate: taskType === 'generate' ? loudness_rate : 0,
+      pitch_rate: taskType === 'generate' ? pitch_rate : 0,
+      include_video,
+      include_subtitles_srt: taskType === 'separate' ? false : include_subtitles_srt,
+      include_subtitles_jsonl: taskType === 'separate' ? false : include_subtitles_jsonl,
+      include_subtitles_source_srt: taskType === 'dubbing' ? include_subtitles_source_srt : false,
+      include_subtitles_source_jsonl: taskType === 'dubbing' ? include_subtitles_source_jsonl : false,
+      watermark,
+      target_language,
+      dialogue_enhancement,
+      glossaries,
+      custom_subtitle_url,
+    },
+  };
+}
+
+export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000, audioTimeout = 900000 } = {}) {
+  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
-  const db = await loadJSON(dbPath, { conversations: [], uploads: [], folders: [] });
+  const db = await loadJSON(dbPath, { conversations: [], uploads: [], folders: [], voices: [] });
   db.folders ??= []; // 旧版 history.json 没有 folders 键
+  db.voices ??= []; // 旧版 history.json 没有 voices 键
   // 丢弃指向已不存在文件夹的引用（手工编辑或部分恢复的文件仍可加载）
   for (const conversation of db.conversations)
     if (conversation.folderId != null && !db.folders.some(f => f.id === conversation.folderId)) delete conversation.folderId;
@@ -450,6 +669,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const pollControllers = new Map();
   const referencingImages = new Map();
   const referencingVideos = new Map();
+  const referencingAudios = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
   const abort = new AbortController();
@@ -607,7 +827,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       oss: ossPublicConfig(),
     };
   };
-  const snapshot = () => ({ conversations: db.conversations, folders: db.folders, config: config() });
+  const snapshot = () => ({ conversations: db.conversations, folders: db.folders, voices: db.voices, config: config() });
   function save() {
     const serialized = JSON.stringify(db);
     const operation = saveQueue.catch(() => {}).then(() => atomicJSON(dbPath, JSON.parse(serialized)));
@@ -823,6 +1043,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (mode === 'before_submit') return '已在发送请求前手动中断，未调用方舟图片生成接口，不会产生计费。';
       return '已断开本地生图请求连接。方舟图片生成接口为同步请求，暂不支持云端取消；若云端已完成推理，仍可能产生计费。';
     }
+    if (run.kind === 'audio') {
+      if (mode === 'before_submit') return '已在发送请求前手动中断，未调用方舟音频生成接口，不会产生计费。';
+      return '已断开本地音频请求连接。方舟音频生成接口为同步请求，暂不支持云端取消；若云端已完成推理，仍可能产生计费。';
+    }
     if (mode === 'before_submit') return '已在提交前手动中断，未向方舟创建视频生成任务，不会产生计费。';
     if (mode === 'local_submit') return '已中止本地提交等待。请求可能已到达方舟，请留意方舟控制台任务列表；若已创建任务，可用任务 ID 恢复追踪。';
     if (mode === 'remote') return '已取消方舟云端排队中的视频生成任务，不会进入生成或计费。';
@@ -1006,6 +1230,384 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       clearRunSubmission(run.id, controller);
     }
   }
+  async function downloadRemoteFile(remoteUrl, targetPath, maxBytes, label) {
+    const remote = new URL(remoteUrl);
+    assert(remote.protocol === 'https:' || (apiBase !== API_BASE && remote.protocol === 'http:'), `${label}地址协议不受支持。`);
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(180000)]);
+    const response = await fetch(remote, { signal });
+    assert(response.ok && response.body, `${label}保存失败（HTTP ${response.status}）。`, 502);
+    assert(!response.headers.get('content-length') || Number(response.headers.get('content-length')) <= maxBytes, `${label}超过本地保存大小上限。`);
+    let length = 0;
+    const limiter = new Transform({
+      transform(chunk, _encoding, callback) {
+        length += chunk.length;
+        callback(length > maxBytes ? new Error(`${label}超过本地保存大小上限。`) : null, chunk);
+      },
+    });
+    const temporary = `${targetPath}.part`;
+    try {
+      await pipeline(Readable.fromWeb(response.body), limiter, createWriteStream(temporary, { mode: 0o600 }), { signal });
+      assert(length > 0, `${label}文件为空。`, 502);
+      await rename(temporary, targetPath);
+      return { size: length, contentType: response.headers.get('content-type') || '' };
+    } catch (error) {
+      await unlink(temporary).catch(() => {});
+      throw error;
+    }
+  }
+  async function audioPayloadFor(run, signal) {
+    const p = run.parameters;
+    const taskType = p.taskType || 'generate';
+    const content = [];
+    if (taskType !== 'dubbing' && run.prompt) {
+      content.push({ type: 'text', text: run.prompt });
+    }
+    let hasVideo = false;
+    for (const asset of run.assets) {
+      if (signal?.aborted) throw signal.reason;
+      if (asset.kind === 'voice') {
+        assert(isValidVoiceUri(asset.voiceUri), '参考音色 ID 格式无效。');
+        content.push({ type: 'audio_url', audio_url: { url: asset.voiceUri }, role: 'reference_audio' });
+      } else if (asset.kind === 'audio') {
+        let url;
+        if (asset.remoteUrl) {
+          url = await resolveVideoReferenceUrl(asset, signal);
+        } else {
+          const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
+          const format = asset.mime === 'audio/mpeg' || asset.mime === 'audio/mp3' || asset.filename.endsWith('.mp3') ? 'mp3' : 'wav';
+          url = `data:audio/${format};base64,${bytes.toString('base64')}`;
+        }
+        content.push({ type: 'audio_url', audio_url: { url }, role: taskType === 'separate' ? 'separate_audio' : 'reference_audio' });
+      } else if (asset.kind === 'video') {
+        hasVideo = true;
+        const videoUrl = await resolveVideoReferenceUrl(asset, signal);
+        assert(typeof videoUrl === 'string' && (/^https?:\/\//i.test(videoUrl) || /^tos:\/\//i.test(videoUrl)), '视频访问链接无效，请重新上传。');
+        content.push({ type: 'video_url', video_url: { url: videoUrl }, role: taskType === 'dubbing' ? 'dubbing_video' : 'reference_video' });
+      } else {
+        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
+        content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: 'reference_image' });
+      }
+    }
+    const audio_config = { sample_rate: p.sample_rate };
+    if (taskType === 'generate') {
+      // 输出成品视频时，官方文档明确要求不要传 speech_rate，避免音画不同步。
+      if (!(p.include_video && hasVideo) && p.speech_rate !== 0) audio_config.speech_rate = p.speech_rate;
+      if (p.loudness_rate !== 0) audio_config.loudness_rate = p.loudness_rate;
+      if (p.pitch_rate !== 0) audio_config.pitch_rate = p.pitch_rate;
+    }
+    const include = [];
+    if (p.include_video && (taskType === 'dubbing' || hasVideo)) include.push('video_url');
+    if (taskType !== 'separate') {
+      if (p.include_subtitles_srt) include.push('subtitles.srt');
+      if (p.include_subtitles_jsonl) include.push('subtitles.jsonl');
+    }
+    if (taskType === 'dubbing') {
+      if (p.include_subtitles_source_srt) include.push('subtitles_source.srt');
+      if (p.include_subtitles_source_jsonl) include.push('subtitles_source.jsonl');
+    }
+    const payload = {
+      model: run.model,
+      content,
+      output_format: p.output_format || 'wav',
+      audio_config,
+      watermark: Boolean(p.watermark),
+      ...(include.length ? { include } : {}),
+    };
+    if (taskType === 'dubbing') {
+      payload.dubbing_config = {
+        target_language: p.target_language,
+        ...(p.dialogue_enhancement && p.dialogue_enhancement !== 'off' ? { dialogue_enhancement: p.dialogue_enhancement } : {}),
+        ...(p.custom_subtitle_url ? { custom_subtitle: { format: 'srt', url: p.custom_subtitle_url } } : {}),
+        ...(p.glossaries?.length ? { glossaries: p.glossaries } : {}),
+      };
+    }
+    return payload;
+  }
+  async function submitAudio(run, controller = new AbortController()) {
+    let sent = false;
+    try {
+      const payload = await audioPayloadFor(run, controller.signal);
+      if (controller.signal.aborted) throw controller.signal.reason;
+      run.status = 'running';
+      run.updatedAt = new Date().toISOString();
+      await changed();
+      if (controller.signal.aborted) throw controller.signal.reason;
+      sent = true;
+      // Seed Audio 1.5 使用同步 Content Generation 接口，无任务轮询 ID；视频翻配最长可能达 10 分钟级。
+      const result = await ark('/contents/generations', 'POST', payload, audioTimeout, controller.signal);
+      if (controller.signal.aborted) throw controller.signal.reason;
+      if (result.error) {
+        throw new AppError(422, clean(result.error.message), result.error.code || 'AudioGenerationFailed');
+      }
+      const rawAudios = Array.isArray(result.content?.audios) ? result.content.audios : [];
+      const audios = [];
+      for (const item of rawAudios) {
+        if (typeof item?.url !== 'string') continue;
+        assert(isAllowedRemoteProtocol(item.url, apiBase), '音频下载地址协议不受支持。', 502);
+        audios.push({
+          remoteUrl: item.url,
+          ...(item.type ? { type: item.type } : {}),
+          ...(item.description ? { description: clean(item.description) } : {}),
+        });
+      }
+      const videoRemoteUrl = typeof result.content?.video_url === 'string' ? result.content.video_url : undefined;
+      if (videoRemoteUrl) assert(isAllowedRemoteProtocol(videoRemoteUrl, apiBase), '生成视频下载地址协议不受支持。', 502);
+      assert(audios.length > 0 || Boolean(videoRemoteUrl), '方舟未返回有效的音频或视频产物地址。', 502);
+      const parseSubtitles = list => {
+        if (!Array.isArray(list)) return [];
+        const items = [];
+        for (const item of list) {
+          if (typeof item?.url !== 'string' || !['srt', 'jsonl'].includes(item.format)) continue;
+          assert(isAllowedRemoteProtocol(item.url, apiBase), '字幕下载地址协议不受支持。', 502);
+          items.push({ format: item.format, remoteUrl: item.url });
+        }
+        return items;
+      };
+      const subtitles = parseSubtitles(result.content?.subtitles);
+      const subtitlesSource = parseSubtitles(result.content?.subtitles_source);
+      const output_format = AUDIO_OUTPUT_FORMATS.has(result.output_format) ? result.output_format : (run.parameters.output_format || 'wav');
+      if (controller.signal.aborted) throw controller.signal.reason;
+      run.result = {
+        ...(result.id ? { responseId: String(result.id) } : {}),
+        audios,
+        ...(videoRemoteUrl ? { videoRemoteUrl } : {}),
+        ...(subtitles.length ? { subtitles } : {}),
+        ...(subtitlesSource.length ? { subtitlesSource } : {}),
+        output_format,
+        audio_config: result.audio_config,
+        ...(result.dubbing_config ? { dubbing_config: result.dubbing_config } : {}),
+        usage: result.usage,
+        cacheStatus: 'pending',
+      };
+      run.status = 'succeeded';
+      run.updatedAt = new Date().toISOString();
+      clearRunSubmission(run.id, controller);
+      await changed();
+      await cacheAudio(run);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        markCancelled(run, sent ? 'local' : 'before_submit');
+        await changed();
+        return;
+      }
+      run.status = !sent || (error instanceof AppError && error.status >= 400 && error.status < 500) ? 'failed' : 'unknown';
+      run.error = { message: clean(error.message), code: error.code || (sent ? 'AudioResultUncertain' : 'AudioPreparationFailed') };
+      run.updatedAt = new Date().toISOString();
+      await changed();
+    } finally {
+      clearRunSubmission(run.id, controller);
+    }
+  }
+  async function cacheAudio(run) {
+    if (!run.result || downloading.has(run.id)) return;
+    const hasUnfinished = (run.result.audios || []).some(a => a.remoteUrl && !a.localUrl)
+      || Boolean(run.result.videoRemoteUrl && !run.result.videoLocalUrl)
+      || (run.result.subtitles || []).some(s => s.remoteUrl && !s.localUrl)
+      || (run.result.subtitlesSource || []).some(s => s.remoteUrl && !s.localUrl);
+    if (!hasUnfinished) {
+      if (run.result.cacheStatus !== 'saved') {
+        run.result.cacheStatus = 'saved';
+        await changed();
+      }
+      return;
+    }
+    downloading.add(run.id);
+    run.result.cacheStatus = 'saving';
+    delete run.result.cacheError;
+    await changed();
+    const errors = [];
+    const audioExt = AUDIO_OUTPUT_EXT[run.result.output_format] || 'wav';
+    try {
+      for (let i = 0; i < (run.result.audios || []).length; i++) {
+        const track = run.result.audios[i];
+        if (!track.remoteUrl || track.localUrl) continue;
+        const filename = `${run.id}-track-${i}.${audioExt}`;
+        try {
+          await downloadRemoteFile(track.remoteUrl, join(dataDir, 'audios', filename), 200 * MB, `音轨 ${i + 1}`);
+          track.filename = filename;
+          track.localUrl = `/media/audios/${filename}`;
+        } catch (error) {
+          errors.push(clean(error.message));
+        }
+      }
+      if (run.result.videoRemoteUrl && !run.result.videoLocalUrl) {
+        let videoExt = 'mp4';
+        try {
+          const pathname = new URL(run.result.videoRemoteUrl).pathname.toLowerCase();
+          if (pathname.endsWith('.mov')) videoExt = 'mov';
+        } catch { /* 默认 mp4 */ }
+        const filename = `${run.id}-video.${videoExt}`;
+        try {
+          await downloadRemoteFile(run.result.videoRemoteUrl, join(dataDir, 'audios', filename), 500 * MB, '配音视频');
+          run.result.videoFilename = filename;
+          run.result.videoLocalUrl = `/media/audios/${filename}`;
+        } catch (error) {
+          errors.push(clean(error.message));
+        }
+      }
+      for (const [list, prefix] of [[run.result.subtitles || [], 'sub'], [run.result.subtitlesSource || [], 'src']]) {
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (!item.remoteUrl || item.localUrl) continue;
+          const filename = `${run.id}-${prefix}-${i}.${item.format}`;
+          try {
+            await downloadRemoteFile(item.remoteUrl, join(dataDir, 'audios', filename), 20 * MB, '字幕文件');
+            item.filename = filename;
+            item.localUrl = `/media/audios/${filename}`;
+          } catch (error) {
+            errors.push(clean(error.message));
+          }
+        }
+      }
+      const primaryLocal = run.result.audios?.find(a => a.localUrl)?.localUrl || run.result.videoLocalUrl;
+      if (primaryLocal) run.result.localUrl = primaryLocal;
+      if (errors.length) {
+        run.result.cacheStatus = 'failed';
+        run.result.cacheError = errors[0];
+      } else {
+        run.result.cacheStatus = 'saved';
+      }
+    } finally {
+      downloading.delete(run.id);
+      await changed();
+    }
+  }
+  async function referenceFromAudio(run, options = {}) {
+    assert(run.kind === 'audio' && run.status === 'succeeded' && run.result, '音频生成完成后才能作为参考素材引用。', 409);
+    if (options.kind === 'video') {
+      assert(run.result.videoRemoteUrl || run.result.videoLocalUrl, '该音频任务未输出成品视频。', 409);
+      const id = `generated-audio-video-${run.id}`;
+      const inflight = referencingVideos.get(id);
+      if (inflight) return inflight;
+      const task = (async () => {
+        const storage = activeStorage();
+        const existing = db.uploads.find(a => a.id === id);
+        const duration = typeof run.result.usage?.final_duration_ms === 'number'
+          ? Math.round((run.result.usage.final_duration_ms / 1000) * 100) / 100
+          : (typeof run.result.usage?.duration_ms === 'number' ? Math.round((run.result.usage.duration_ms / 1000) * 100) / 100 : undefined);
+        const sourceCreatedAt = run.updatedAt || run.createdAt;
+        const probe = run.result.videoRemoteUrl ? await probeRemoteVideoUrl(run.result.videoRemoteUrl, sourceCreatedAt) : { ok: false };
+        if (probe.ok) {
+          let filename = existing?.filename || '';
+          let size = probe.contentLength || existing?.size || 0;
+          let previewUrl = run.result.videoRemoteUrl;
+          if (run.result.videoFilename) {
+            const sourcePath = join(dataDir, 'audios', run.result.videoFilename);
+            const ext = extname(run.result.videoFilename).slice(1) || 'mp4';
+            const targetName = `${id}.${ext}`;
+            const targetPath = join(dataDir, 'uploads', targetName);
+            try {
+              const sourceStat = await stat(sourcePath);
+              size = sourceStat.size;
+              if (!existing?.filename) {
+                const tempPath = `${targetPath}.part`;
+                await pipeline(createReadStream(sourcePath), createWriteStream(tempPath, { mode: 0o600 }));
+                await rename(tempPath, targetPath);
+              }
+              filename = targetName;
+              previewUrl = `/media/uploads/${targetName}`;
+            } catch { /* 继续使用远程地址预览 */ }
+          }
+          const asset = {
+            id,
+            kind: 'video',
+            filename,
+            name: `配音视频-${run.id.slice(0, 8)}.mp4`,
+            mime: run.result.videoFilename?.endsWith('.mov') ? 'video/quicktime' : 'video/mp4',
+            size,
+            ...(duration !== undefined ? { duration } : {}),
+            url: previewUrl,
+            remoteUrl: run.result.videoRemoteUrl,
+            remoteSource: 'ark',
+            sourceCreatedAt,
+            uploadedAt: existing?.uploadedAt || new Date().toISOString(),
+          };
+          const idx = db.uploads.findIndex(a => a.id === id);
+          if (idx >= 0) db.uploads[idx] = asset;
+          else db.uploads.push(asset);
+          await save();
+          return asset;
+        }
+        assert(run.result.videoFilename, '该配音视频的方舟临时链接已过期且未保存到本机，请先点击「重新保存」。', 409);
+        assert(storage.configured, '该配音视频的方舟临时链接已过期，请先在工作台设置中配置对象存储（火山引擎 TOS、腾讯云 COS 或阿里云 OSS）后重试。', 400);
+        const sourcePath = join(dataDir, 'audios', run.result.videoFilename);
+        const ext = extname(run.result.videoFilename).slice(1) || 'mp4';
+        const asset = await uploadLocalVideoAssetToStorage({
+          id,
+          kind: 'video',
+          filename: `${id}.${ext}`,
+          name: `配音视频-${run.id.slice(0, 8)}.${ext}`,
+          mime: ext === 'mov' ? 'video/quicktime' : 'video/mp4',
+          ...(duration !== undefined ? { duration } : {}),
+        }, sourcePath, storage);
+        const idx = db.uploads.findIndex(a => a.id === id);
+        if (idx >= 0) db.uploads[idx] = asset;
+        else db.uploads.push(asset);
+        await save();
+        return asset;
+      })();
+      referencingVideos.set(id, task);
+      try { return await task; }
+      finally { referencingVideos.delete(id); }
+    }
+    const trackIndex = Number.isInteger(options.trackIndex) && options.trackIndex >= 0 ? options.trackIndex : 0;
+    const track = run.result.audios?.[trackIndex];
+    assert(track && track.localUrl && track.filename, '音频保存到本机后才能作为参考音频使用，请稍候或重新保存。', 409);
+    const fmt = run.result.output_format || 'wav';
+    assert(fmt === 'wav' || fmt === 'mp3', '仅 WAV 和 MP3 格式的生成音频可直接作为参考音频（当前为 ' + fmt.toUpperCase() + '）。', 400);
+    const id = `generated-audio-${run.id}-${trackIndex}`;
+    const inflight = referencingAudios.get(id);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const existing = db.uploads.find(a => a.id === id);
+      if (existing?.filename) {
+        try {
+          await stat(join(dataDir, 'uploads', existing.filename));
+          return existing;
+        } catch { /* 本地引用副本缺失时重新复制 */ }
+      }
+      const sourcePath = join(dataDir, 'audios', track.filename);
+      let sourceStat;
+      try { sourceStat = await stat(sourcePath); }
+      catch { throw new AppError(409, '本机音频文件不存在，请先点击「重新保存」。'); }
+      assert(sourceStat.size <= 90 * MB, '该音频超过最大 90MB 参考音频限制。');
+      const filename = `${id}.${fmt}`;
+      const targetPath = join(dataDir, 'uploads', filename);
+      const tempPath = `${targetPath}.part`;
+      try {
+        await pipeline(createReadStream(sourcePath), createWriteStream(tempPath, { mode: 0o600 }));
+        await rename(tempPath, targetPath);
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        throw error;
+      }
+      const duration = run.parameters?.taskType === 'separate'
+        ? undefined
+        : (typeof run.result.usage?.final_duration_ms === 'number'
+          ? Math.round((run.result.usage.final_duration_ms / 1000) * 100) / 100
+          : (typeof run.result.usage?.duration_ms === 'number' ? Math.round((run.result.usage.duration_ms / 1000) * 100) / 100 : undefined));
+      const trackLabel = track.description ? `${track.description.slice(0, 16)}` : `生成音频-${run.id.slice(0, 8)}${run.result.audios.length > 1 ? `-轨${trackIndex + 1}` : ''}`;
+      const asset = {
+        id,
+        kind: 'audio',
+        filename,
+        name: `${trackLabel}.${fmt}`,
+        mime: fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+        size: sourceStat.size,
+        ...(duration !== undefined ? { duration } : {}),
+        url: `/media/uploads/${filename}`,
+        uploadedAt: existing?.uploadedAt || new Date().toISOString(),
+      };
+      const idx = db.uploads.findIndex(a => a.id === id);
+      if (idx >= 0) db.uploads[idx] = asset;
+      else db.uploads.push(asset);
+      await save();
+      return asset;
+    })();
+    referencingAudios.set(id, task);
+    try { return await task; }
+    finally { referencingAudios.delete(id); }
+  }
   async function cacheImage(run) {
     if (!run.result?.remoteUrl || run.result.localUrl || downloading.has(run.id)) return;
     downloading.add(run.id);
@@ -1090,7 +1692,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     finally { referencingImages.delete(id); }
   }
   async function referenceFromVideo(run) {
-    assert(run.kind !== 'image' && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
+    assert(run.kind !== 'image' && run.kind !== 'audio' && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
     const id = `generated-video-${run.id}`;
     const inflight = referencingVideos.get(id);
     if (inflight) return inflight;
@@ -1243,7 +1845,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
   }
   async function poll(run) {
-    if (run.kind === 'image' || !run.taskId || !['queued', 'running'].includes(run.status) || polling.has(run.id) || cancelling.has(run.id)) return;
+    if (run.kind === 'image' || run.kind === 'audio' || !run.taskId || !['queued', 'running'].includes(run.status) || polling.has(run.id) || cancelling.has(run.id)) return;
     polling.add(run.id);
     const pollController = new AbortController();
     pollControllers.set(run.id, pollController);
@@ -1291,7 +1893,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       const pollController = pollControllers.get(run.id);
       if (pollController) pollController.abort(USER_CANCEL);
       try {
-        if (run.kind === 'image') {
+        if (run.kind === 'image' || run.kind === 'audio') {
           const controller = runControllers.get(run.id);
           const operation = runOperations.get(run.id)?.promise;
           if (controller) {
@@ -1339,12 +1941,22 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   }
 
   for (const run of allRuns()) {
-    if (run.status === 'submitting' || (run.kind === 'image' && ACTIVE.has(run.status))) {
+    if (run.status === 'submitting' || ((run.kind === 'image' || run.kind === 'audio') && ACTIVE.has(run.status))) {
       run.status = 'unknown';
-      run.error = { code: 'InterruptedSubmission', message: run.kind === 'image' ? '上次生成图片时本地服务中断，无法确认生成结果。请在方舟控制台核对请求记录；本地不会自动重复生成。' : '上次提交时本地服务中断。请先在方舟控制台确认任务是否已创建，再决定是否重新生成。' };
+      run.error = {
+        code: 'InterruptedSubmission',
+        message: run.kind === 'image'
+          ? '上次生成图片时本地服务中断，无法确认生成结果。请在方舟控制台核对请求记录；本地不会自动重复生成。'
+          : run.kind === 'audio'
+            ? '上次生成音频时本地服务中断，无法确认生成结果。请在方舟控制台核对请求记录；本地不会自动重复生成。'
+            : '上次提交时本地服务中断。请先在方舟控制台确认任务是否已创建，再决定是否重新生成。',
+      };
     }
     if (run.result?.cacheStatus === 'saving') run.result.cacheStatus = 'pending';
-    if (run.status === 'succeeded' && !run.result?.localUrl && ['pending', undefined].includes(run.result?.cacheStatus)) background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
+    if (run.status === 'succeeded' && ['pending', undefined].includes(run.result?.cacheStatus)) {
+      if (run.kind === 'audio') background(() => cacheAudio(run));
+      else if (!run.result?.localUrl) background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
+    }
   }
   await save();
   const timer = setInterval(() => {
@@ -1352,7 +1964,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     let available = 4 - polling.size;
     for (const run of allRuns()) {
       if (available <= 0) break;
-      if (run.kind !== 'image' && ['queued', 'running'].includes(run.status) && Date.now() >= (nextPoll.get(run.id) || 0) && !polling.has(run.id) && !cancelling.has(run.id)) {
+      if (run.kind !== 'image' && run.kind !== 'audio' && ['queued', 'running'].includes(run.status) && Date.now() >= (nextPoll.get(run.id) || 0) && !polling.has(run.id) && !cancelling.has(run.id)) {
         available--;
         nextPoll.set(run.id, Date.now() + pollInterval);
         background(() => poll(run));
@@ -1368,7 +1980,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     try { metadata = await stat(file); }
     catch { throw new AppError(404, '文件不存在。'); }
     const headers = { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' };
-    if (download) headers['Content-Disposition'] = `attachment; filename="${file.includes('/images/') ? 'seedream' : 'seedance'}-${file.split('/').pop()}"`;
+    if (download) headers['Content-Disposition'] = `attachment; filename="${file.includes('/images/') ? 'seedream' : file.includes('/audios/') ? 'seedaudio' : 'seedance'}-${file.split('/').pop()}"`;
     const range = req.headers.range;
     let start = 0;
     let end = metadata.size - 1;
@@ -1419,7 +2031,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         }
         if (input.clearKey === true) delete updated.apiKey;
         if (input.model !== undefined) {
-          assert(typeof input.model === 'string' && (getModel(input.model.trim()) || /^ep-[\w-]{1,140}$/.test(input.model.trim())), '请选择受支持的 Seedance / Seedream 模型，或填写 ep- 接入点 ID。');
+          assert(typeof input.model === 'string' && (getModel(input.model.trim()) || /^ep-[\w-]{1,140}$/.test(input.model.trim())), '请选择受支持的 Seedance / Seedream / Seed Audio 模型，或填写 ep- 接入点 ID。');
           updated.model = input.model.trim();
         }
         if (input.modelProfile !== undefined) {
@@ -1573,6 +2185,224 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           throw new AppError(error.status || 502, clean(error.message || `上传参考视频到${storage.label}失败。`), error.code || 'StorageUploadFailed');
         }
       }
+      if (path === '/api/uploads/audio' && req.method === 'POST') {
+        const mime = req.headers['content-type']?.split(';')[0];
+        assert(AUDIO_UPLOAD_TYPES[mime], '音频仅支持 WAV 或 MP3 格式。', 415);
+        const maxAudioUpload = 90 * MB;
+        assert(!req.headers['content-length'] || Number(req.headers['content-length']) <= maxAudioUpload, '音频文件不能超过 90MB。', 413);
+        const id = randomUUID();
+        const ext = AUDIO_UPLOAD_TYPES[mime];
+        const normalizedMime = ext === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+        const filename = `${id}.${ext}`;
+        const target = join(dataDir, 'uploads', filename);
+        const temp = `${target}.part`;
+        const hash = createHash('sha256');
+        let size = 0;
+        let headBytes = Buffer.alloc(0);
+        try {
+          const inspector = new Transform({
+            transform(chunk, _encoding, callback) {
+              size += chunk.length;
+              if (size > maxAudioUpload) { callback(new AppError(413, '音频文件不能超过 90MB。')); return; }
+              if (headBytes.length < 32) {
+                headBytes = Buffer.concat([headBytes, chunk.subarray(0, 32 - headBytes.length)]);
+              }
+              hash.update(chunk);
+              callback(null, chunk);
+            },
+          });
+          await pipeline(req, inspector, createWriteStream(temp, { mode: 0o600 }));
+          const actualMime = detectedAudio(headBytes);
+          assert(size > 0 && actualMime === normalizedMime, '文件内容与音频格式不匹配，请选择有效的 WAV 或 MP3 文件。');
+          await rename(temp, target);
+          let name = `参考音频.${ext}`;
+          try { name = decodeURIComponent(req.headers['x-file-name'] || name).slice(0, 200); } catch { /* 使用默认名称 */ }
+          const duration = parseOptionalNumber(req.headers['x-audio-duration'], 0.1, 600);
+          const asset = {
+            id,
+            kind: 'audio',
+            filename,
+            name,
+            mime: normalizedMime,
+            size,
+            ...(duration !== undefined ? { duration: Math.round(duration * 100) / 100 } : {}),
+            url: `/media/uploads/${filename}`,
+            uploadedAt: new Date().toISOString(),
+          };
+          // 超过 15MB 的音频（如音频分轨大文件）若已配置对象存储，自动上传并返回访问链接，避免超大 Base64 请求体。
+          const storage = activeStorage();
+          if (size > 15 * MB && storage.configured) {
+            const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+            const objectKey = `${storage.config.prefix}/${dateFolder}/${filename}`;
+            const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]);
+            const uploaded = storage.provider === 'cos'
+              ? await putFileToCos({ config: storage.config, key: objectKey, filePath: target, contentType: normalizedMime, contentLength: size, signal })
+              : storage.provider === 'oss'
+                ? await putFileToOss({ config: storage.config, key: objectKey, filePath: target, contentType: normalizedMime, contentLength: size, signal })
+                : await putFileToTos({ config: storage.config, key: objectKey, filePath: target, contentType: normalizedMime, contentLength: size, sha256: hash.digest('hex'), signal, veBin });
+            asset.remoteUrl = uploaded.url;
+            asset.remoteSource = storage.provider;
+            asset[storage.provider] = {
+              bucket: storage.config.bucket,
+              region: storage.config.region,
+              endpoint: storage.config.endpoint,
+              key: uploaded.key,
+              ...(storage.config.publicBaseUrl ? { publicBaseUrl: storage.config.publicBaseUrl } : {}),
+            };
+          }
+          db.uploads.push(asset);
+          await save();
+          return json(res, 201, asset);
+        } catch (error) {
+          await unlink(temp).catch(() => {});
+          await unlink(target).catch(() => {});
+          if (error instanceof AppError) throw error;
+          throw new AppError(error.status || 502, clean(error.message || '上传音频失败。'), error.code || 'AudioUploadFailed');
+        }
+      }
+      if (path === '/api/uploads/voice' && req.method === 'POST') {
+        const input = await jsonBody(req);
+        const uri = typeof input.uri === 'string' ? input.uri.trim() : '';
+        assert(isValidVoiceUri(uri), '音色 ID 格式不正确，请使用 speaker:// 或 file:// 前缀。');
+        const voiceSource = uri.startsWith('speaker://') ? 'speaker' : 'file';
+        const rawId = uri.slice(uri.indexOf('://') + 3);
+        const name = (typeof input.name === 'string' && input.name.trim() ? input.name.trim() : rawId).slice(0, 120);
+        const description = typeof input.description === 'string' ? input.description.trim().slice(0, 500) : '';
+        const id = `voice-${createHash('sha256').update(uri).digest('hex').slice(0, 16)}`;
+        const asset = {
+          id,
+          kind: 'voice',
+          filename: '',
+          name,
+          mime: 'audio/x-voice',
+          size: 0,
+          url: '',
+          voiceUri: uri,
+          voiceSource,
+          ...(description ? { description } : {}),
+          uploadedAt: new Date().toISOString(),
+        };
+        const existingIndex = db.uploads.findIndex(item => item.id === id);
+        if (existingIndex >= 0) db.uploads[existingIndex] = asset;
+        else db.uploads.push(asset);
+        await save();
+        return json(res, 201, asset);
+      }
+      if (path === '/api/uploads/subtitle' && req.method === 'POST') {
+        const storage = activeStorage();
+        assert(storage.configured, `请先在工作台设置中配置对象存储（当前选择：${storage.label}），才能上传本地 SRT 字幕文件；或直接填写公网 SRT 链接。`);
+        const bytes = await body(req, 5 * MB);
+        assert(bytes.length > 0, '字幕文件不能为空。');
+        const text = bytes.toString('utf8');
+        assert(/-->/.test(text), '文件内容不符合 SRT 字幕格式（缺少时间戳分隔符 -->）。');
+        const id = randomUUID();
+        const filename = `${id}.srt`;
+        const target = join(dataDir, 'uploads', filename);
+        try {
+          await writeFile(target, bytes, { mode: 0o600 });
+          const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+          const objectKey = `${storage.config.prefix}/${dateFolder}/${filename}`;
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]);
+          const uploaded = storage.provider === 'cos'
+            ? await putFileToCos({ config: storage.config, key: objectKey, filePath: target, contentType: 'text/plain; charset=utf-8', contentLength: bytes.length, signal })
+            : storage.provider === 'oss'
+              ? await putFileToOss({ config: storage.config, key: objectKey, filePath: target, contentType: 'text/plain; charset=utf-8', contentLength: bytes.length, signal })
+              : await putFileToTos({ config: storage.config, key: objectKey, filePath: target, contentType: 'text/plain; charset=utf-8', contentLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), signal, veBin });
+          await unlink(target).catch(() => {});
+          return json(res, 201, { url: uploaded.url, size: bytes.length, provider: storage.provider });
+        } catch (error) {
+          await unlink(target).catch(() => {});
+          if (error instanceof AppError) throw error;
+          throw new AppError(error.status || 502, clean(error.message || `上传字幕文件到${storage.label}失败。`), error.code || 'SubtitleUploadFailed');
+        }
+      }
+      if (path === '/api/voices/register' && req.method === 'POST') {
+        assert(key(), '请先在设置中填写 ARK API Key。', 401);
+        const mime = req.headers['content-type']?.split(';')[0];
+        assert(AUDIO_UPLOAD_TYPES[mime], '音色注册文件仅支持 WAV 或 MP3 格式。', 415);
+        const bytes = await body(req, 15 * MB);
+        const ext = AUDIO_UPLOAD_TYPES[mime];
+        const normalizedMime = ext === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+        assert(bytes.length > 0 && detectedAudio(bytes) === normalizedMime, '文件内容与音频格式不匹配，请选择有效的 WAV 或 MP3 音频。');
+        const duration = parseOptionalNumber(req.headers['x-audio-duration'], 0.1, 600);
+        if (duration !== undefined) {
+          assert(duration >= 2 && duration <= 30, '音色注册音频时长需在 2–30 秒之间。');
+        }
+        let filename = `voice_sample.${ext}`;
+        try { filename = decodeURIComponent(req.headers['x-file-name'] || filename).slice(0, 200); } catch { /* 默认名称 */ }
+        let description = '';
+        try { description = decodeURIComponent(req.headers['x-voice-description'] || '').trim().slice(0, 500); } catch { /* 空描述 */ }
+        const requestedModel = typeof req.headers['x-audio-model'] === 'string' && req.headers['x-audio-model'].trim()
+          ? req.headers['x-audio-model'].trim()
+          : DEFAULT_AUDIO_MODEL;
+        const form = new FormData();
+        form.append('purpose', 'voice');
+        form.append('model', requestedModel);
+        form.append('expire_at', '-1');
+        if (description) form.append('description', description);
+        form.append('file', new Blob([bytes], { type: normalizedMime }), filename);
+        const response = await fetch(`${apiBase}/files`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key()}` },
+          body: form,
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120000)]),
+        });
+        const raw = await response.text();
+        let data;
+        try { data = JSON.parse(raw); }
+        catch { throw new AppError(502, `方舟 Files API 返回了非 JSON 响应（HTTP ${response.status}）。`, 'InvalidResponse'); }
+        if (!response.ok) throw new AppError(response.status, clean(data.error?.message || data.message || `音色注册失败（HTTP ${response.status}）。`), data.error?.code || `HTTP_${response.status}`);
+        assert(typeof data.id === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(data.id), '方舟未返回有效的音色文件 ID。', 502);
+        const uri = `file://${data.id}`;
+        const voice = {
+          id: data.id,
+          uri,
+          filename: data.filename || filename,
+          ...(description || data.description ? { description: description || data.description } : {}),
+          model: data.model || requestedModel,
+          bytes: data.bytes || bytes.length,
+          mime_type: data.mime_type || normalizedMime,
+          createdAt: new Date().toISOString(),
+        };
+        const existingVoiceIdx = db.voices.findIndex(v => v.id === voice.id);
+        if (existingVoiceIdx >= 0) db.voices[existingVoiceIdx] = voice;
+        else db.voices.unshift(voice);
+        const assetId = `voice-${createHash('sha256').update(uri).digest('hex').slice(0, 16)}`;
+        const asset = {
+          id: assetId,
+          kind: 'voice',
+          filename: '',
+          name: description ? description.slice(0, 28) : filename.replace(/\.[^.]+$/, ''),
+          mime: 'audio/x-voice',
+          size: 0,
+          url: '',
+          voiceUri: uri,
+          voiceSource: 'file',
+          ...(voice.description ? { description: voice.description } : {}),
+          uploadedAt: voice.createdAt,
+        };
+        const existingAssetIdx = db.uploads.findIndex(item => item.id === assetId);
+        if (existingAssetIdx >= 0) db.uploads[existingAssetIdx] = asset;
+        else db.uploads.push(asset);
+        await changed();
+        return json(res, 201, { voice, asset });
+      }
+      const voiceDeleteRoute = path.match(/^\/api\/voices\/([a-zA-Z0-9._-]+)$/);
+      if (voiceDeleteRoute && req.method === 'DELETE') {
+        const voiceId = voiceDeleteRoute[1];
+        const index = db.voices.findIndex(v => v.id === voiceId);
+        assert(index >= 0, '未找到该注册音色。', 404);
+        if (key()) {
+          try {
+            await ark(`/files/${encodeURIComponent(voiceId)}`, 'DELETE', undefined, 30000);
+          } catch (error) {
+            if (!(error instanceof AppError && error.status === 404)) throw error;
+          }
+        }
+        db.voices.splice(index, 1);
+        await changed();
+        return json(res, 200, { ok: true, id: voiceId });
+      }
       if (path === '/api/uploads' && req.method === 'POST') {
         const mime = req.headers['content-type']?.split(';')[0];
         assert(IMAGE_TYPES[mime], '仅支持 JPG、PNG、WEBP、GIF 图片。', 415);
@@ -1597,13 +2427,22 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const selectedModel = input.model || modelId();
         const spec = modelOptions().find(m => m.id === selectedModel);
         assert(spec, '请选择受支持的模型，或先在设置中配置接入点。');
-        const validated = spec.kind === 'image' ? validateImageGeneration(input, db.uploads, spec) : validateGeneration(input, db.uploads, spec);
+        const validated = spec.kind === 'image'
+          ? validateImageGeneration(input, db.uploads, spec)
+          : spec.kind === 'audio'
+            ? validateAudioGeneration(input, db.uploads, spec, { allowHttpUrl: apiBase !== API_BASE })
+            : validateGeneration(input, db.uploads, spec);
         let conversation = input.conversationId ? db.conversations.find(c => c.id === input.conversationId) : null;
         if (input.conversationId) assert(conversation, '会话不存在，请新建会话。', 404);
         const now = new Date().toISOString();
         const run = { id: randomUUID(), requestId: input.requestId, kind: spec.kind, ...validated, model: selectedModel, modelProfile: spec.profileId || spec.id, modelName: spec.name, status: 'submitting', createdAt: now, updatedAt: now };
         if (!conversation) {
-          conversation = { id: randomUUID(), title: validated.prompt.slice(0, 24) || (validated.assets.some(a => a.kind === 'video') ? '参考视频创作' : '参考图片创作'), createdAt: now, updatedAt: now, runs: [] };
+          const fallbackTitle = spec.kind === 'audio'
+            ? (validated.parameters.taskType === 'dubbing'
+              ? `视频翻配 · ${DUBBING_LANGUAGES.find(l => l.code === validated.parameters.target_language)?.label || validated.parameters.target_language}`
+              : validated.parameters.taskType === 'separate' ? '音频分轨创作' : '音频生成创作')
+            : (validated.assets.some(a => a.kind === 'video') ? '参考视频创作' : '参考图片创作');
+          conversation = { id: randomUUID(), title: validated.prompt.slice(0, 24) || fallbackTitle, createdAt: now, updatedAt: now, runs: [] };
           db.conversations.unshift(conversation);
         }
         conversation.runs.push(run);
@@ -1611,7 +2450,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         await changed();
         const controller = new AbortController();
         runControllers.set(run.id, controller);
-        const promise = background(() => run.kind === 'image' ? submitImage(run, controller) : submit(run, controller));
+        const promise = background(() => run.kind === 'image' ? submitImage(run, controller) : run.kind === 'audio' ? submitAudio(run, controller) : submit(run, controller));
         runOperations.set(run.id, { controller, promise });
         return json(res, 202, { conversationId: conversation.id, run });
       }
@@ -1629,6 +2468,17 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           if (run.kind === 'image') {
             const name = safeName(run.result?.filename);
             if (name) files.add(join(dataDir, 'images', name));
+          } else if (run.kind === 'audio') {
+            for (const track of run.result?.audios || []) {
+              const name = safeName(track?.filename);
+              if (name) files.add(join(dataDir, 'audios', name));
+            }
+            const videoName = safeName(run.result?.videoFilename);
+            if (videoName) files.add(join(dataDir, 'audios', videoName));
+            for (const sub of [...(run.result?.subtitles || []), ...(run.result?.subtitlesSource || [])]) {
+              const name = safeName(sub?.filename);
+              if (name) files.add(join(dataDir, 'audios', name));
+            }
           } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
         }
         const conversations = db.conversations.length;
@@ -1683,6 +2533,17 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             if (run.kind === 'image') {
               const name = safeName(run.result?.filename);
               if (name) files.add(join(dataDir, 'images', name));
+            } else if (run.kind === 'audio') {
+              for (const track of run.result?.audios || []) {
+                const name = safeName(track?.filename);
+                if (name) files.add(join(dataDir, 'audios', name));
+              }
+              const videoName = safeName(run.result?.videoFilename);
+              if (videoName) files.add(join(dataDir, 'audios', videoName));
+              for (const sub of [...(run.result?.subtitles || []), ...(run.result?.subtitlesSource || [])]) {
+                const name = safeName(sub?.filename);
+                if (name) files.add(join(dataDir, 'audios', name));
+              }
             } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
           }
           db.conversations = db.conversations.filter(c => c.folderId !== folder.id);
@@ -1729,15 +2590,31 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)\/(refresh|cache|recover|reference|cancel)$/);
       if (taskRoute && req.method === 'POST') {
         const run = runById(taskRoute[1]);
-        if (taskRoute[2] === 'reference') return json(res, 200, await (run.kind === 'image' ? referenceFromImage(run) : referenceFromVideo(run)));
+        if (taskRoute[2] === 'reference') {
+          let options = {};
+          if (req.headers['content-type']?.split(';')[0] === 'application/json') {
+            const raw = (await body(req, MB)).toString().trim();
+            if (raw) {
+              try { options = JSON.parse(raw); }
+              catch { throw new AppError(400, 'JSON 格式不正确。'); }
+              assert(options && typeof options === 'object' && !Array.isArray(options), '请求格式不正确。');
+            }
+          }
+          return json(res, 200, await (run.kind === 'image' ? referenceFromImage(run) : run.kind === 'audio' ? referenceFromAudio(run, options) : referenceFromVideo(run)));
+        }
         if (taskRoute[2] === 'cancel') return json(res, 200, await cancelTask(run));
-        if (taskRoute[2] === 'refresh') { assert(run.kind !== 'image', '图片生成没有独立的状态查询接口。'); await poll(run); }
+        if (taskRoute[2] === 'refresh') { assert(run.kind !== 'image' && run.kind !== 'audio', '图片和音频生成为同步接口，没有独立的状态查询接口。'); await poll(run); }
         if (taskRoute[2] === 'cache') {
-          assert(run.result?.remoteUrl, '尚未生成可保存的结果。');
-          background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
+          if (run.kind === 'audio') {
+            assert(Boolean(run.result?.audios?.length || run.result?.videoRemoteUrl), '尚未生成可保存的音频或视频结果。');
+            background(() => cacheAudio(run));
+          } else {
+            assert(run.result?.remoteUrl, '尚未生成可保存的结果。');
+            background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
+          }
         }
         if (taskRoute[2] === 'recover') {
-          const canRecover = run.kind !== 'image' && (run.status === 'unknown' || (run.status === 'cancelled' && (run.cancelMode === 'local' || run.cancelMode === 'local_submit')));
+          const canRecover = run.kind !== 'image' && run.kind !== 'audio' && (run.status === 'unknown' || (run.status === 'cancelled' && (run.cancelMode === 'local' || run.cancelMode === 'local_submit')));
           assert(canRecover, '此任务不支持通过视频任务 ID 恢复。');
           const input = await jsonBody(req);
           const taskId = input.taskId !== undefined ? input.taskId : run.taskId;
@@ -1757,12 +2634,25 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         return json(res, 200, run);
       }
       if (req.method === 'GET' || req.method === 'HEAD') {
-        const upload = db.uploads.find(a => a.url === path);
+        const upload = db.uploads.find(a => a.url && a.url === path);
         if (upload) return await serveFile(req, res, join(dataDir, 'uploads', upload.filename));
         const image = allRuns().find(r => r.kind === 'image' && r.result?.localUrl === path);
         if (image) return await serveFile(req, res, join(dataDir, 'images', image.result.filename), url.searchParams.has('download'));
-        const video = allRuns().find(r => r.kind !== 'image' && r.result?.localUrl === path);
+        const video = allRuns().find(r => r.kind !== 'image' && r.kind !== 'audio' && r.result?.localUrl === path);
         if (video) return await serveFile(req, res, join(dataDir, 'videos', `${video.id}.mp4`), url.searchParams.has('download'));
+        if (path.startsWith('/media/audios/')) {
+          const requestedName = path.slice('/media/audios/'.length);
+          const matchedAudioFile = allRuns()
+            .filter(r => r.kind === 'audio' && r.result)
+            .flatMap(r => [
+              ...(r.result.audios || []).map(t => t.filename),
+              r.result.videoFilename,
+              ...(r.result.subtitles || []).map(s => s.filename),
+              ...(r.result.subtitlesSource || []).map(s => s.filename),
+            ])
+            .find(name => name && name === requestedName);
+          if (matchedAudioFile) return await serveFile(req, res, join(dataDir, 'audios', matchedAudioFile), url.searchParams.has('download'));
+        }
         // Static files are explicitly allowlisted; settings and history are never exposed.
         const staticFiles = new Set(['/index.html', '/build/app.js', '/build/app.css', '/assets/mountains.svg', '/assets/bottle.svg', '/assets/moon.svg', '/assets/mark.svg']);
         const resource = path === '/' ? '/index.html' : path;

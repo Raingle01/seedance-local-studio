@@ -1,13 +1,15 @@
-import { MODELS, IMAGE_MODELS } from '../public/models.js';
+import { MODELS, IMAGE_MODELS, AUDIO_MODELS } from '../public/models.js';
 
 export type VideoModel = (typeof MODELS)[number] & { profileId?: string };
 export type ImageModel = (typeof IMAGE_MODELS)[number] & { profileId?: string };
-export type Model = VideoModel | ImageModel;
+export type AudioModel = (typeof AUDIO_MODELS)[number] & { profileId?: string };
+export type Model = VideoModel | ImageModel | AudioModel;
+export type CreationKind = 'image' | 'video' | 'audio';
 export type StorageProvider = 'tos' | 'cos' | 'oss';
 export type AssetTosMeta = { bucket: string; region: string; endpoint: string; key: string; publicBaseUrl?: string };
 export type Asset = {
   id: string;
-  kind?: 'image' | 'video';
+  kind?: 'image' | 'video' | 'audio' | 'voice';
   filename: string;
   name: string;
   mime: string;
@@ -16,6 +18,9 @@ export type Asset = {
   width?: number;
   height?: number;
   duration?: number;
+  voiceUri?: string;
+  voiceSource?: 'speaker' | 'file';
+  description?: string;
   remoteUrl?: string;
   remoteSource?: 'ark' | 'tos' | 'cos' | 'oss';
   tos?: AssetTosMeta;
@@ -26,7 +31,29 @@ export type Asset = {
 export type OmniTaskType = 'reference' | 'edit' | 'extend' | 'auto';
 export type Parameters = { mode: 'reference' | 'frames'; omniTaskType?: OmniTaskType; ratio: string; resolution: string; duration: number; generate_audio: boolean; watermark: boolean };
 export type ImageParameters = { ratio: string; resolution: string; output_format: 'png' | 'jpeg'; background: 'auto' | 'transparent' | 'opaque'; watermark: boolean };
-export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; model: string };
+export type AudioTaskType = 'generate' | 'separate' | 'dubbing';
+export type AudioOutputFormat = 'wav' | 'mp3' | 'pcm' | 'ogg_opus';
+export type DialogueEnhancement = 'off' | 'low' | 'medium' | 'high';
+export type AudioGlossary = { source: string; target?: string };
+export type AudioParameters = {
+  taskType: AudioTaskType;
+  output_format: AudioOutputFormat;
+  sample_rate: number;
+  speech_rate: number;
+  loudness_rate: number;
+  pitch_rate: number;
+  include_video: boolean;
+  include_subtitles_srt: boolean;
+  include_subtitles_jsonl: boolean;
+  include_subtitles_source_srt: boolean;
+  include_subtitles_source_jsonl: boolean;
+  watermark: boolean;
+  target_language: string;
+  dialogue_enhancement: DialogueEnhancement;
+  glossaries: AudioGlossary[];
+  custom_subtitle_url: string;
+};
+export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; audioParameters: AudioParameters; model: string };
 export type CancelMode = 'remote' | 'local' | 'before_submit' | 'local_submit';
 type RunBase<P> = {
   id: string; requestId: string; taskId?: string; prompt: string; assets: Asset[]; parameters: P;
@@ -37,7 +64,48 @@ type RunBase<P> = {
 type ResultBase = { remoteUrl: string; localUrl?: string; cacheStatus: string; cacheError?: string; usage?: { total_tokens: number; generated_images?: number } };
 export type VideoRun = RunBase<Parameters> & { kind?: 'video'; result?: ResultBase & { resolution?: string; ratio?: string; duration?: number } };
 export type ImageRun = RunBase<ImageParameters> & { kind: 'image'; result?: ResultBase & { size?: string; output_format: 'png' | 'jpeg'; background?: string; width?: number; height?: number; filename?: string } };
-export type Run = VideoRun | ImageRun;
+export type AudioTrackType = 'speaker' | 'sfx' | 'bgm' | 'composite';
+export type AudioTrackResult = {
+  remoteUrl: string;
+  localUrl?: string;
+  filename?: string;
+  type?: AudioTrackType;
+  description?: string;
+};
+export type SubtitleResult = {
+  format: 'srt' | 'jsonl';
+  remoteUrl: string;
+  localUrl?: string;
+  filename?: string;
+};
+export type AudioRunResult = {
+  responseId?: string;
+  audios: AudioTrackResult[];
+  videoRemoteUrl?: string;
+  videoLocalUrl?: string;
+  videoFilename?: string;
+  subtitles?: SubtitleResult[];
+  subtitlesSource?: SubtitleResult[];
+  output_format: AudioOutputFormat;
+  audio_config?: { sample_rate?: number; speech_rate?: number; loudness_rate?: number; pitch_rate?: number };
+  dubbing_config?: { target_language?: string };
+  usage?: { duration_ms?: number; final_duration_ms?: number };
+  localUrl?: string;
+  cacheStatus: string;
+  cacheError?: string;
+};
+export type AudioRun = RunBase<AudioParameters> & { kind: 'audio'; result?: AudioRunResult };
+export type Run = VideoRun | ImageRun | AudioRun;
+export type RegisteredVoice = {
+  id: string;
+  uri: string;
+  filename: string;
+  description?: string;
+  model: string;
+  bytes?: number;
+  mime_type?: string;
+  createdAt: string;
+};
 export type Folder = { id: string; name: string; createdAt: string; updatedAt: string };
 export type Conversation = { id: string; title: string; createdAt: string; updatedAt: string; runs: Run[]; folderId?: string | null };
 export type TosConfig = {
@@ -80,4 +148,4 @@ export type OssConfig = {
 };
 export type StorageSummary = { provider: StorageProvider; configured: boolean; label: string };
 export type Config = { hasApiKey: boolean; keySource: string | null; model: string; modelProfile: string; models: Model[]; apiBase?: string; storage?: StorageSummary; tos?: TosConfig; cos?: CosConfig; oss?: OssConfig };
-export type Snapshot = { conversations: Conversation[]; folders: Folder[]; config: Config };
+export type Snapshot = { conversations: Conversation[]; folders: Folder[]; voices?: RegisteredVoice[]; config: Config };

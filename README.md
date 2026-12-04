@@ -1,6 +1,6 @@
-# 即刻 · 图片与视频创作工作台
+# 即刻 · 图片、视频与音频创作工作台
 
-一个本地运行的 Seedance 视频与 Seedream 图片创作工作台。界面参考 OpenArt 的创作布局，使用深色背景与亮绿色（#AAFF03）主题，保留左侧会话记录、右侧聊天式生成结果。前端由 React、TypeScript、Tailwind CSS 与 shadcn/ui 构建。
+一个本地运行的 Seedance 视频、Seedream 图片与 Seed Audio 音频创作工作台。界面参考 OpenArt 的创作布局，使用深色背景与亮绿色（#AAFF03）主题，保留左侧会话记录、右侧聊天式生成结果。前端由 React、TypeScript、Tailwind CSS 与 shadcn/ui 构建。
 
 ## 启动
 
@@ -35,11 +35,11 @@ PORT=3000
 
 ## 创作流程
 
-1. 在输入框上方选择「图片生成」或「视频生成」，再选择模型。
-2. 输入提示词，可通过选择文件、拖拽、在输入框 / 页面内直接按 `⌘V / Ctrl+V` 粘贴截图，或点击「历史图片」直接复用历史会话中生成和上传过的图片（默认按当前会话筛选，可一键切换全局并按生成/上传或关键词过滤）。图片生成必须填写提示词；视频可以只提供符合当前模式要求的参考图。
-3. 图片可设置比例、分辨率、PNG / JPEG、背景和水印；视频可设置多图参考或首尾帧模式、比例、分辨率、时长、声音和水印。
-4. 点击「生成图片 / 生成视频」，或按 `Enter` 直接发送；`Shift + Enter` 换行。中文输入法选词时不会发送。
-5. 页面自动更新生成状态，图片支持放大预览与下载，视频支持播放与下载；结果会尝试自动保存到本机，保存失败时可手动「重新保存」。历史消息中较长的提示词会折叠为三行，点击「展开全部」可查看全文或收起。
+1. 在输入框上方选择「图片生成」、「视频生成」或「音频生成」，再选择模型。
+2. 输入提示词，可通过选择文件、拖拽、在输入框 / 页面内直接按 `⌘V / Ctrl+V` 粘贴截图，或点击「历史图片」直接复用历史会话中生成和上传过的图片（默认按当前会话筛选，可一键切换全局并按生成/上传或关键词过滤）。图片生成必须填写提示词；视频可以只提供符合当前模式要求的参考图；音频支持文生音频、多模态参考生音频、音频分轨以及免提示词的多语种视频翻配。
+3. 图片可设置比例、分辨率、PNG / JPEG、背景和水印；视频可设置多图参考或首尾帧模式、比例、分辨率、时长、声音和水印；音频可切换音频生成 / 音频分轨 / 视频翻配，并配置输出格式、采样率、语速/音量/音调、附加产物（成品视频与 SRT/JSONL 字幕）以及翻配语种、人声增强、术语词/热词或外部 SRT 字幕。
+4. 点击「生成图片 / 生成视频 / 生成音频」，或按 `Enter` 直接发送；`Shift + Enter` 换行。中文输入法选词时不会发送。
+5. 页面自动更新生成状态，图片支持放大预览与下载，视频支持播放、下载与一键视频翻配，音频支持在线播放、多轨试听、字幕在线预览与下载；结果会尝试自动保存到本机，保存失败时可手动「重新保存」。历史消息中较长的提示词会折叠为三行，点击「展开全部」可查看全文或收起。
 
 每次生成使用当前提示词与参考图片。聊天记录用于组织创作，不会把之前所有文字自动拼入下一次请求。「再次创作 / 复用提示词」会带回原提示词、参考图片、模型及参数，修改后再提交。
 
@@ -62,6 +62,19 @@ PORT=3000
 - 返回的图片链接有效期为 24 小时；本地会自动保存 PNG / JPEG 原文件。保存失败时可下载原图或点击「重新保存」，该操作只重新下载，不会再次生成。
 
 本次界面接入图片生成与连续编辑，未提供图层拆分、富文本 OCR 的操作入口。
+
+## Seed Audio 1.5 音频生成
+
+使用 `doubao-seed-audio-1-5-261128`，与图片、视频共用已配置的 ARK API Key；账户需在火山方舟开通该模型。
+
+- **四类任务模式**：
+  - **文生音频**：输入含具体台词的提示词（暂不支持纯音乐），单次最长生成 6 分钟包含人声、配乐、音效与环境声的完整音频。
+  - **多模态参考生音频**：支持音频参考（最多 6 段 WAV / MP3 或音色 ID，单段 2–30 秒、≤ 15MB，总时长 ≤ 180 秒）、图片参考（最多 1 张 ≤ 10MB 人物图片，与音视频互斥）、视频参考（1 段 4–360 秒 MP4 / MOV，≤ 200MB）及音视频组合参考（TAV2A）；多参考音频可在提示词中通过 `@音频1`、`@音频2` 按顺序绑定角色。
+  - **音频分轨**：上传 1 段 2–360 秒、≤ 90MB 的 WAV / MP3 音频并描述拆分策略，最多输出 6 条独立音轨（`speaker` 人声 / `sfx` 音效 / `bgm` 背景音乐 / `composite` 复合轨），支持每条音轨单独试听、下载和引用。
+  - **视频翻配**：上传 1 段视频或在 Seedance 生成的视频卡片下方点击「视频翻配」一键带入，支持中/英源视频翻配至 30 个目标语种，支持人声增强（关闭/轻度/中度/高度）、自动翻译术语词/热词表（最多 20 对）或按外部 UTF-8 SRT 字幕配音，并可同步输出翻配成品视频与源/目标语言 SRT/JSONL 字幕。
+- **固定音色引用与注册**：支持直接选用豆包语音合成 2.0 预置精品音色（`speaker://`）、手动输入音色 ID，或通过方舟 Files API（`purpose=voice`、`expire_at=-1`）上传 2–30 秒清晰人声永久注册自有音色（`file://file-v-...`）。
+- **输出配置**：支持 `WAV`、`MP3`、`PCM`、`OGG Opus` 格式与 8kHz–48kHz 采样率（`OGG Opus` 固定 48kHz）；文生音频与多模态参考生音频支持调节语速（`-50~100`）、音量（`-50~100`）与音调（`-12~12`）（输出成品视频时自动锁定语速为 0 避免音画不同步）；支持音频水印开关。
+- **同步接口与本地缓存**：服务端调用同步 `POST /api/v3/contents/generations`（默认超时 15 分钟以覆盖视频翻配场景），通过 SSE 推送状态并自动将音频、成品视频和字幕文件保存到 `.data/audios/`；支持随时点击「中断生成」断开本地连接（同步接口暂不支持云端取消）。
 
 ## 模型与参数
 
@@ -99,10 +112,11 @@ PORT=3000
 ```text
 .data/
   settings.json      # 本机配置和密钥，不进入版本控制
-  history.json       # 会话、任务、参数与素材索引
-  uploads/           # 上传的参考图片
+  history.json       # 会话、任务、参数、素材与注册音色索引
+  uploads/           # 上传的参考图片、参考视频与参考音频
   videos/            # 自动保存的视频
   images/            # 自动保存的 PNG / JPEG 图片
+  audios/            # 自动保存的音频、翻配成品视频与 SRT/JSONL 字幕
 ```
 
 图片和视频的本地保存上限分别为 50MB、500MB。超过限制或下载失败时，会保留远程地址和错误提示；远程地址过期后无法保证还能找回文件。
@@ -149,4 +163,4 @@ npm test
 
 本项目采用 [MIT 许可证](LICENSE)。第三方组件的声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。许可证适用于本项目代码，不授予火山方舟模型或 API 服务的使用权限。
 
-官方参考：[Seedream 5.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedream-5-5)、[图片生成 API](https://ark.volcengine.com/region:cn-beijing/docs/image-generation-api)、[Seedance 2.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-5)、[模型列表](https://ark.volcengine.com/region:cn-beijing/docs/model-list)、[创建视频任务](https://ark.volcengine.com/region:cn-beijing/docs/create-video-generation-task-api)、[查询视频任务](https://ark.volcengine.com/region:cn-beijing/docs/get-video-generation-task-api)。
+官方参考：[Seed Audio 1.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seed-audio-1-5)、[音频生成 API](https://ark.volcengine.com/region:cn-beijing/docs/generate-audio-api)、[Seedream 5.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedream-5-5)、[图片生成 API](https://ark.volcengine.com/region:cn-beijing/docs/image-generation-api)、[Seedance 2.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-5)、[模型列表](https://ark.volcengine.com/region:cn-beijing/docs/model-list)、[创建视频任务](https://ark.volcengine.com/region:cn-beijing/docs/create-video-generation-task-api)、[查询视频任务](https://ark.volcengine.com/region:cn-beijing/docs/get-video-generation-task-api)。
