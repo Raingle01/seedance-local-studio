@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from 'react';
-import { ArrowUpRight, ChevronDown, Film, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, LoaderCircle, MessageSquare, MoreHorizontal, Pencil, Plus, Search, Settings2, Trash2 } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, Film, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, LoaderCircle, MessageSquare, MoreHorizontal, Pencil, Plus, Scissors, Search, Settings2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -22,8 +22,8 @@ function dateGroup(iso: string) {
   today.setDate(today.getDate() - 1);
   return date.toDateString() === today.toDateString() ? '昨天' : '更早的创作';
 }
-type Props = { studio: Studio; search: string; onSearch: (value: string) => void; onRename: (c: Conversation) => void; onDelete: (c: Conversation) => void; onCreateFolder: () => void; onRenameFolder: (f: Folder) => void; onDeleteFolder: (f: Folder) => void };
-export function StudioSidebar({ studio, search, onSearch, onRename, onDelete, onCreateFolder, onRenameFolder, onDeleteFolder }: Props) {
+type Props = { studio: Studio; workspaceMode: 'create' | 'editor'; onWorkspaceModeChange: (mode: 'create' | 'editor') => void; search: string; onSearch: (value: string) => void; onRename: (c: Conversation) => void; onDelete: (c: Conversation) => void; onCreateFolder: () => void; onRenameFolder: (f: Folder) => void; onDeleteFolder: (f: Folder) => void };
+export function StudioSidebar({ studio, workspaceMode, onWorkspaceModeChange, search, onSearch, onRename, onDelete, onCreateFolder, onRenameFolder, onDeleteFolder }: Props) {
   const { setOpenMobile } = useSidebar();
   const [clearing, setClearing] = useState(false);
   const [clearBusy, setClearBusy] = useState(false);
@@ -37,7 +37,7 @@ export function StudioSidebar({ studio, search, onSearch, onRename, onDelete, on
   const unfiled = conversations.filter(c => !c.folderId);
   const groups = new Map<string, Conversation[]>();
   for (const c of unfiled) { const label = dateGroup(c.updatedAt); groups.set(label, [...(groups.get(label) || []), c]); }
-  function select(id: string | null) { studio.selectConversation(id); setOpenMobile(false); }
+  function select(id: string | null) { onWorkspaceModeChange('create'); studio.selectConversation(id); setOpenMobile(false); }
   function toggleFolder(id: string) {
     setCollapsedFolders(previous => {
       const next = previous.includes(id) ? previous.filter(f => f !== id) : [...previous, id];
@@ -53,7 +53,7 @@ export function StudioSidebar({ studio, search, onSearch, onRename, onDelete, on
         onDragStart={event => { event.dataTransfer.setData(DRAG_MIME, c.id); event.dataTransfer.effectAllowed = 'move'; setDraggingId(c.id); }}
         onDragEnd={() => setDraggingId(null)}
         className={draggingId === c.id ? 'opacity-50' : undefined}>
-        <SidebarMenuButton className="h-10 gap-2.5 px-3 text-xs data-[active=true]:bg-primary/10 data-[active=true]:text-foreground" isActive={c.id === studio.activeId} onClick={() => select(c.id)} title={c.title}><MessageSquare className="text-muted-foreground" /><span>{c.title}</span>{c.runs.some(r => activeStatuses.has(r.status)) ? <span className="ml-auto size-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-label="正在生成" /> : null}</SidebarMenuButton>
+        <SidebarMenuButton className="h-10 gap-2.5 px-3 text-xs data-[active=true]:bg-primary/10 data-[active=true]:text-foreground" isActive={workspaceMode === 'create' && c.id === studio.activeId} onClick={() => select(c.id)} title={c.title}><MessageSquare className="text-muted-foreground" /><span>{c.title}</span>{c.runs.some(r => activeStatuses.has(r.status)) ? <span className="ml-auto size-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-label="正在生成" /> : null}</SidebarMenuButton>
         <DropdownMenu><DropdownMenuTrigger asChild><SidebarMenuAction className="top-2" showOnHover aria-label={`管理会话 ${c.title}`}><MoreHorizontal /></SidebarMenuAction></DropdownMenuTrigger><DropdownMenuContent side="right" align="start" className="min-w-36">
           <DropdownMenuItem onSelect={() => onRename(c)} className="gap-2 text-xs"><Pencil className="size-3.5" />重命名</DropdownMenuItem>
           {folders.length ? <DropdownMenuSub>
@@ -76,7 +76,38 @@ export function StudioSidebar({ studio, search, onSearch, onRename, onDelete, on
           <img src="/assets/mark.svg" alt="" className="size-8" /><span className="text-[22px] font-semibold tracking-wide">即刻</span><span className="pt-1 text-[8px] tracking-[.2em] text-muted-foreground">STUDIO</span>
         </Button>
         <Button id="new-chat" variant="secondary" onClick={() => select(null)} className="h-10 justify-start gap-2.5 border border-border/60 bg-secondary/80 text-xs shadow-none"><Plus className="size-4" />开启新创作<ArrowUpRight className="ml-auto size-3.5 text-muted-foreground" /></Button>
-        <div className="flex items-center gap-2.5 rounded-md border border-primary/15 bg-primary/6 px-3 py-2.5 text-xs"><Film className="size-4 text-primary" /><span>创作工作台</span><Badge variant="outline" className="ml-auto border-transparent p-0 text-[7px] font-normal tracking-wider text-muted-foreground">IMAGE · VIDEO · AUDIO</Badge></div>
+        <div className="space-y-1.5">
+          <button
+            id="nav-create-workspace"
+            type="button"
+            onClick={() => { onWorkspaceModeChange('create'); setOpenMobile(false); }}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-md border px-3 py-2.5 text-left text-xs transition-colors',
+              workspaceMode === 'create'
+                ? 'border-primary/25 bg-primary/8 text-foreground'
+                : 'border-transparent text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
+            )}
+          >
+            <Film className={cn('size-4', workspaceMode === 'create' ? 'text-primary' : 'text-muted-foreground')} />
+            <span>创作工作台</span>
+            <Badge variant="outline" className="ml-auto border-transparent p-0 text-[7px] font-normal tracking-wider text-muted-foreground">IMAGE · VIDEO · AUDIO</Badge>
+          </button>
+          <button
+            id="nav-editor-workspace"
+            type="button"
+            onClick={() => { onWorkspaceModeChange('editor'); setOpenMobile(false); }}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-md border px-3 py-2.5 text-left text-xs transition-colors',
+              workspaceMode === 'editor'
+                ? 'border-primary/25 bg-primary/8 text-foreground'
+                : 'border-transparent text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
+            )}
+          >
+            <Scissors className={cn('size-4', workspaceMode === 'editor' ? 'text-primary' : 'text-muted-foreground')} />
+            <span>剪辑工作台</span>
+            <Badge variant="outline" className="ml-auto border-transparent p-0 text-[7px] font-normal tracking-wider text-muted-foreground">EDIT · DUB</Badge>
+          </button>
+        </div>
       </SidebarHeader>
       <SidebarContent className="gap-0 px-2">
         <SidebarGroup className="pb-1">

@@ -11,6 +11,7 @@ import { MODELS, ALL_MODELS, IMAGE_MODELS, AUDIO_MODELS, IMAGE_SIZES, DEFAULT_MO
 import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrlAsync, testTosConnection } from './tos.mjs';
 import { defaultCosEndpoint, isCosConfigured, normalizeCosConfig, putFileToCos, resolveCosAccessUrl, testCosConnection } from './cos.mjs';
 import { defaultOssEndpoint, isOssConfigured, normalizeOssConfig, normalizeOssRegion, putFileToOss, resolveOssAccessUrl, testOssConnection } from './oss.mjs';
+import { createEditorService } from './editor.mjs';
 
 export const MODEL = DEFAULT_MODEL;
 const API_BASE = 'https://ark.cn-beijing.volces.com/api/v3';
@@ -46,6 +47,7 @@ const MIME = {
   '.opus': 'audio/ogg',
   '.srt': 'text/plain; charset=utf-8',
   '.jsonl': 'application/x-ndjson; charset=utf-8',
+  '.bin': 'application/octet-stream',
 };
 
 class AppError extends Error {
@@ -830,6 +832,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   }
   function emit() {
     const packet = `event: state\ndata: ${JSON.stringify(snapshot())}\n\n`;
+    for (const response of listeners) if (!response.destroyed) response.write(packet);
+  }
+  function emitEditor(payload) {
+    const packet = `event: editor\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const response of listeners) if (!response.destroyed) response.write(packet);
   }
   async function changed() { await save(); emit(); }
@@ -1952,6 +1958,19 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
   }
   await save();
+  const editor = await createEditorService({
+    dataDir,
+    ark,
+    hasApiKey: () => Boolean(key()),
+    downloadRemoteFile,
+    runById,
+    cacheVideo,
+    cacheAudio,
+    clean,
+    emitEditor,
+    abort,
+    audioTimeout,
+  });
   const timer = setInterval(() => {
     if (closing) return;
     let available = 4 - polling.size;
@@ -1973,7 +1992,16 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     try { metadata = await stat(file); }
     catch { throw new AppError(404, '文件不存在。'); }
     const headers = { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' };
-    if (download) headers['Content-Disposition'] = `attachment; filename="${file.includes('/images/') ? 'seedream' : file.includes('/audios/') ? 'seedaudio' : 'seedance'}-${file.split('/').pop()}"`;
+    if (download) {
+      const prefix = file.includes('/editor/exports/')
+        ? 'seedance-edit'
+        : file.includes('/images/')
+          ? 'seedream'
+          : file.includes('/audios/')
+            ? 'seedaudio'
+            : 'seedance';
+      headers['Content-Disposition'] = `attachment; filename="${prefix}-${file.split('/').pop()}"`;
+    }
     const range = req.headers.range;
     let start = 0;
     let end = metadata.size - 1;
@@ -2007,6 +2035,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       assert(req.headers['sec-fetch-site'] !== 'cross-site', '不允许跨站访问本地服务。', 403);
       const url = new URL(req.url, `http://${host}`);
       const path = url.pathname;
+      if (await editor.handleRequest(req, res, url, { json, jsonBody, serveFile })) return;
       if (path === '/api/state' && req.method === 'GET') return json(res, 200, snapshot());
       if (path === '/api/events' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -2650,13 +2679,15 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const staticFiles = new Set(['/index.html', '/build/app.js', '/build/app.css', '/assets/mountains.svg', '/assets/bottle.svg', '/assets/moon.svg', '/assets/mark.svg']);
         const resource = path === '/' ? '/index.html' : path;
         if (staticFiles.has(resource)) return await serveFile(req, res, join(PUBLIC, resource));
+        if (/^\/build\/chunks\/[a-zA-Z0-9._-]+\.js$/.test(resource)) return await serveFile(req, res, join(PUBLIC, resource));
       }
       throw new AppError(404, '页面或接口不存在。');
     } catch (error) {
       if (res.headersSent) return res.end();
-      const status = error instanceof AppError ? error.status : 500;
-      json(res, status, { error: { message: error instanceof AppError ? clean(error.message) : '本地服务发生错误，请查看终端。', code: error instanceof AppError ? error.code : 'LocalError' } });
-      if (!(error instanceof AppError)) console.error(clean(error.message));
+      const isExpected = error instanceof AppError || (typeof error?.status === 'number' && error.status >= 400 && error.status < 600);
+      const status = isExpected ? error.status : 500;
+      json(res, status, { error: { message: isExpected ? clean(error.message) : '本地服务发生错误，请查看终端。', code: isExpected ? (error.code || '') : 'LocalError' } });
+      if (!isExpected) console.error(clean(error.message));
     }
   });
   server.requestTimeout = 300000;
@@ -2669,6 +2700,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       abort.abort();
       for (const listener of listeners) listener.end();
       await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); });
+      await editor.close();
       while (operations.size) await Promise.allSettled([...operations]);
       await saveQueue;
       await settingsQueue;

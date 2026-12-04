@@ -31,6 +31,7 @@ type Props = {
   onReuse: (run: AudioRun) => void;
   onReferenceAudio: (run: AudioRun, trackIndex?: number, targetTaskType?: 'generate' | 'separate') => Promise<void>;
   onReferenceVideo: (run: AudioRun, options?: { forDubbing?: boolean }) => Promise<void>;
+  onOpenEditor?: (runId: string) => void;
 };
 
 const trackTypeBadgeStyle: Record<string, string> = {
@@ -40,7 +41,7 @@ const trackTypeBadgeStyle: Record<string, string> = {
   composite: 'border-violet-400/30 bg-violet-400/10 text-violet-300',
 };
 
-export function AudioRunCard({ run, onReuse, onReferenceAudio, onReferenceVideo }: Props) {
+export function AudioRunCard({ run, onReuse, onReferenceAudio, onReferenceVideo, onOpenEditor }: Props) {
   const p = run.parameters;
   const result = run.result;
   const running = activeStatuses.has(run.status);
@@ -405,6 +406,11 @@ export function AudioRunCard({ run, onReuse, onReferenceAudio, onReferenceVideo 
                 <a href={result.videoLocalUrl ? `${result.videoLocalUrl}?download=1` : result.videoRemoteUrl} download={Boolean(result.videoLocalUrl)} target={result.videoLocalUrl ? undefined : '_blank'} rel="noreferrer">
                   <Download />下载成品视频
                 </a>
+              </Button>
+            ) : null}
+            {videoSource && onOpenEditor ? (
+              <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onOpenEditor(run.id)}>
+                <Scissors className="text-primary" />剪辑与配音
               </Button>
             ) : null}
             {tracks.length === 1 && canRefAsAudio && tracks[0].localUrl ? <>

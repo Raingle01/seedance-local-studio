@@ -1,17 +1,22 @@
 import { build, context } from 'esbuild';
 import { spawn } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const watch = process.argv.includes('--watch');
 await mkdir(resolve(root, 'public/build'), { recursive: true });
+// 清理过期的代码分割 chunk，避免构建目录累积历史产物
+await rm(resolve(root, 'public/build/chunks'), { recursive: true, force: true });
 const options = {
   absWorkingDir: root,
-  entryPoints: ['src/main.tsx'],
-  outfile: 'public/build/app.js',
+  entryPoints: { app: 'src/main.tsx' },
+  outdir: 'public/build',
+  entryNames: '[name]',
+  chunkNames: 'chunks/[name]-[hash]',
   bundle: true,
+  splitting: true,
   format: 'esm',
   target: ['es2022'],
   minify: true,

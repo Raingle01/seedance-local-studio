@@ -62,6 +62,12 @@ export function useStudio() {
       try { applySnapshot(JSON.parse(event.data)); setOnline(true); }
       catch { toast.error('同步记录失败，请刷新页面重试。'); }
     });
+    stream.addEventListener('editor', event => {
+      try {
+        const detail = JSON.parse((event as MessageEvent<string>).data);
+        window.dispatchEvent(new CustomEvent('studio:editor-event', { detail }));
+      } catch { /* 忽略格式异常的剪辑事件 */ }
+    });
     stream.onopen = () => setOnline(true);
     stream.onerror = () => setOnline(false);
     return () => { controller.abort(); stream.close(); };
