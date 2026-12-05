@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -710,21 +711,46 @@ export function DubbingPanel({
                       {showRegisterBox ? '收起注册' : '注册克隆音色'}
                     </button>
                   </div>
-                  <select
-                    id="editor-voice-select"
-                    value={voiceUri}
-                    onChange={e => setVoiceUri(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input bg-background/80 px-2.5 text-xs text-foreground outline-none focus:border-ring"
-                  >
-                    {voiceOptions.custom.length > 0 ? (
-                      <optgroup label="我的已注册克隆音色">
-                        {voiceOptions.custom.map(v => <option key={v.uri} value={v.uri}>{v.name}</option>)}
-                      </optgroup>
-                    ) : null}
-                    <optgroup label="豆包 2.0 精选预置音色">
-                      {voiceOptions.presets.map(v => <option key={v.uri} value={v.uri}>{v.name}</option>)}
-                    </optgroup>
-                  </select>
+                  <Select value={voiceUri} onValueChange={setVoiceUri}>
+                    <SelectTrigger
+                      id="editor-voice-select"
+                      aria-label="选择音色"
+                      className="h-9 gap-2 bg-background/50 text-xs shadow-none focus:ring-ring/50"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2 [&>span]:truncate">
+                        <Mic className="size-3.5 shrink-0 text-muted-foreground" />
+                        <SelectValue placeholder="选择音色" />
+                      </div>
+                    </SelectTrigger>
+                    <SelectContent
+                      position="popper"
+                      sideOffset={5}
+                      collisionPadding={12}
+                      className="max-h-[min(18rem,var(--radix-select-content-available-height))] min-w-[var(--radix-select-trigger-width)] border-border/80 p-1 shadow-xl"
+                    >
+                      {voiceOptions.custom.length > 0 ? (
+                        <>
+                          <SelectGroup>
+                            <SelectLabel className="px-2 py-2 text-[10px] font-medium text-muted-foreground">我的已注册克隆音色</SelectLabel>
+                            {voiceOptions.custom.map(v => (
+                              <SelectItem key={v.uri} value={v.uri} className="cursor-pointer rounded-md py-2 text-xs">
+                                {v.name}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                          <SelectSeparator className="my-1 bg-border/60" />
+                        </>
+                      ) : null}
+                      <SelectGroup>
+                        <SelectLabel className="px-2 py-2 text-[10px] font-medium text-muted-foreground">豆包 2.0 精选预置音色</SelectLabel>
+                        {voiceOptions.presets.map(v => (
+                          <SelectItem key={v.uri} value={v.uri} className="cursor-pointer rounded-md py-2 text-xs">
+                            {v.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
 
                   {showRegisterBox ? (
                     <div className="space-y-2 rounded-md border border-border/80 bg-background/50 p-2.5">
