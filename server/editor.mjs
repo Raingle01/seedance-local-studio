@@ -9,10 +9,12 @@ import { DEFAULT_AUDIO_MODEL, PRESET_VOICES } from '../public/models.js';
 
 const MB = 1024 * 1024;
 const MAX_EDITOR_VIDEO_BYTES = 500 * MB;
+const MAX_REF_VOICE_UPLOAD_BYTES = 100 * MB;
+const MAX_REF_VOICE_FINAL_BYTES = 15 * MB;
 const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov' };
 const PEAKS_HZ = 50; // 每秒 50 个波形峰值采样点（20ms 窗口）
 const SAFE_FILENAME_RE = /^[\w.-]{1,200}$/;
-const VOICE_URI_RE = /^(speaker|file):\/\/[a-zA-Z0-9._-]{1,160}$/;
+const VOICE_URI_RE = /^(speaker|file|local-ref):\/\/[a-zA-Z0-9._-]{1,160}$/;
 
 class EditorError extends Error {
   constructor(status, message, code = '') {
@@ -48,6 +50,13 @@ function detectedVideo(bytes) {
   if (bytes.length < 12) return false;
   const boxType = bytes.toString('ascii', 4, 8);
   return ['ftyp', 'moov', 'wide', 'mdat', 'free', 'skip', 'pnot'].includes(boxType);
+}
+
+function detectedDirectAudio(bytes) {
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE') return 'wav';
+  if (bytes.length >= 3 && bytes.toString('ascii', 0, 3) === 'ID3') return 'mp3';
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'mp3';
+  return null;
 }
 
 async function loadJSON(path, fallback) {
@@ -307,13 +316,15 @@ export async function createEditorService({
   const dubsDir = join(editorDir, 'dubs');
   const cacheDir = join(editorDir, 'cache');
   const exportsDir = join(editorDir, 'exports');
-  for (const dir of [editorDir, mediaDir, dubsDir, cacheDir, exportsDir]) {
+  const refVoicesDir = join(editorDir, 'ref-voices');
+  for (const dir of [editorDir, mediaDir, dubsDir, cacheDir, exportsDir, refVoicesDir]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
 
   const dbPath = join(editorDir, 'projects.json');
-  const db = await loadJSON(dbPath, { projects: [] });
+  const db = await loadJSON(dbPath, { projects: [], refVoices: [] });
   db.projects ??= [];
+  db.refVoices ??= [];
 
   // 服务重启恢复：将未完成的中断任务标记为失败，避免前端永久转圈
   let recovered = false;
@@ -738,15 +749,21 @@ export async function createEditorService({
     assert(Number.isFinite(endTime) && endTime > startTime + 0.05, '选区结束时间必须大于开始时间。');
 
     const voiceUri = typeof input.voiceUri === 'string' ? input.voiceUri.trim() : '';
+    let localRefVoice = null;
     if (voiceUri) {
-      assert(VOICE_URI_RE.test(voiceUri), '音色 ID 格式不正确，请使用预置音色或已注册音色。');
+      assert(VOICE_URI_RE.test(voiceUri), '音色 ID 格式不正确，请使用预置音色、已注册音色或上传的参考音色。');
+      if (voiceUri.startsWith('local-ref://')) {
+        const refId = voiceUri.slice('local-ref://'.length);
+        localRefVoice = db.refVoices.find(v => v.id === refId) || null;
+        assert(localRefVoice, '选中的本地参考音色不存在或已被删除，请重新选择。', 404);
+      }
     }
     const presetMatch = voiceUri.startsWith('speaker://')
       ? PRESET_VOICES.find(v => `speaker://${v.id}` === voiceUri)
       : null;
     const voiceName = (typeof input.voiceName === 'string' && input.voiceName.trim()
       ? input.voiceName.trim()
-      : presetMatch?.name || (voiceUri ? voiceUri.slice(voiceUri.indexOf('://') + 3) : '默认音色')).slice(0, 80);
+      : localRefVoice?.name || presetMatch?.name || (voiceUri ? voiceUri.slice(voiceUri.indexOf('://') + 3) : '默认音色')).slice(0, 80);
 
     const speechRate = Number.isInteger(Number(input.speechRate)) ? clamp(Number(input.speechRate), -50, 100) : 0;
     const loudnessRate = Number.isInteger(Number(input.loudnessRate)) ? clamp(Number(input.loudnessRate), -50, 100) : 0;
@@ -801,7 +818,17 @@ export async function createEditorService({
           ? (text.includes('@音频1') ? text : `请使用@音频1的音色自然流畅地朗读以下配音台词，不要添加额外开场白：${text}`)
           : text;
         const content = [{ type: 'text', text: promptText }];
-        if (voiceUri) {
+        if (localRefVoice) {
+          const refFile = safeFilename(localRefVoice.filename);
+          assert(refFile, '参考音色文件名无效。', 500);
+          const refBytes = await readFile(join(refVoicesDir, refFile), { signal: controller.signal });
+          const refFmt = refFile.endsWith('.mp3') ? 'mp3' : 'wav';
+          content.push({
+            type: 'audio_url',
+            audio_url: { url: `data:audio/${refFmt};base64,${refBytes.toString('base64')}` },
+            role: 'reference_audio',
+          });
+        } else if (voiceUri) {
           content.push({ type: 'audio_url', audio_url: { url: voiceUri }, role: 'reference_audio' });
         }
         const audio_config = { sample_rate: 44100 };
@@ -1340,29 +1367,164 @@ export async function createEditorService({
     }, sourcePath);
   }
 
+  // 上传并标准化用户自有参考音色（支持任意常见音频/视频，自动用 FFmpeg 转为合规 2–30s MP3/WAV）
+  async function saveRefVoiceFromTempFile(tempInputPath, headBytes, rawName, source = 'upload') {
+    const probed = await probeFile(tempInputPath, abort.signal);
+    assert(probed.hasAudio && probed.duration > 0, '未在该文件中检测到有效音频轨道。');
+    assert(probed.duration >= 2, `参考音色时长需至少 2 秒（当前仅 ${probed.duration.toFixed(1)} 秒），请提供更清晰完整的人声片段。`);
+
+    const id = randomUUID();
+    const directExt = detectedDirectAudio(headBytes);
+    const inputStat = await stat(tempInputPath);
+    const canKeepDirect = Boolean(directExt) && !probed.hasVideo && probed.duration <= 30 && inputStat.size <= MAX_REF_VOICE_FINAL_BYTES;
+
+    let filename;
+    let finalDuration = probed.duration;
+    let trimmed = false;
+    let converted = false;
+
+    if (canKeepDirect) {
+      filename = `ref-${id}.${directExt}`;
+      await rename(tempInputPath, join(refVoicesDir, filename));
+    } else {
+      const caps = await detectCapabilities();
+      assert(caps.ffmpeg, '转换该格式或裁切超长参考音色需要本机 FFmpeg，或请直接上传 2–30 秒 WAV / MP3 文件。', 503, 'FFmpegUnavailable');
+      trimmed = probed.duration > 30;
+      converted = !directExt || probed.hasVideo;
+      filename = `ref-${id}.mp3`;
+      const finalPath = join(refVoicesDir, filename);
+      const tempOut = `${finalPath}.part.mp3`;
+      const targetDur = trimmed ? 29.5 : probed.duration;
+      try {
+        await spawnCapture(ffmpegBin, [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', tempInputPath,
+          '-vn',
+          ...(trimmed ? ['-t', String(targetDur)] : []),
+          '-ac', '1',
+          '-ar', '44100',
+          '-c:a', 'libmp3lame',
+          '-b:a', '128k',
+          tempOut,
+        ], { signal: abort.signal, timeoutMs: 60000 });
+        await rename(tempOut, finalPath);
+        const outProbed = await probeFile(finalPath, abort.signal);
+        finalDuration = outProbed.duration || targetDur;
+      } catch (error) {
+        await unlink(tempOut).catch(() => {});
+        throw error;
+      } finally {
+        await unlink(tempInputPath).catch(() => {});
+      }
+    }
+
+    const finalPath = join(refVoicesDir, filename);
+    const finalStat = await stat(finalPath);
+    assert(finalStat.size > 0 && finalStat.size <= MAX_REF_VOICE_FINAL_BYTES, '参考音色文件超过 15MB 限制。');
+
+    const cleanName = rawName.replace(/\.[^.]+$/, '').trim().slice(0, 60) || `参考音色 ${db.refVoices.length + 1}`;
+    const voice = {
+      id,
+      uri: `local-ref://${id}`,
+      name: cleanName,
+      filename,
+      url: `/media/editor/ref-voices/${filename}`,
+      mime: filename.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav',
+      size: finalStat.size,
+      duration: roundTime(finalDuration, 2),
+      source,
+      createdAt: new Date().toISOString(),
+    };
+    db.refVoices.unshift(voice);
+    await save();
+    broadcast({ type: 'ref-voices-updated', refVoices: db.refVoices });
+    return { voice, trimmed, converted, refVoices: db.refVoices };
+  }
+
+  // 从当前剪辑项目时间轴选区 [startTime, endTime] 一键提取原视频人声为参考音色
+  async function extractRefVoiceFromProject(project, input) {
+    const caps = await detectCapabilities();
+    assert(caps.ffmpeg, '从视频提取参考音色需要本机 FFmpeg。', 503, 'FFmpegUnavailable');
+    const startTime = Math.max(0, roundTime(Number(input.startTime) || 0, 3));
+    const endTime = roundTime(Number(input.endTime), 3);
+    assert(Number.isFinite(endTime) && endTime - startTime >= 2, '从视频提取参考音色时，选中段落时长需至少 2 秒。');
+    const clippedEnd = roundTime(Math.min(endTime, startTime + 29.5), 3);
+
+    const mediaMap = new Map((project.media || []).map(m => [m.id, m]));
+    const { items: layout } = computeTimelineLayout(project.videoClips || []);
+    assert(layout.length > 0, '当前项目时间轴为空，无法提取参考音色。');
+
+    // 收集与 [startTime, clippedEnd] 有交集且包含原声的视频切片
+    const segments = [];
+    for (const clip of layout) {
+      const segStart = Math.max(startTime, clip.timelineStart);
+      const segEnd = Math.min(clippedEnd, clip.timelineEnd);
+      if (segEnd - segStart <= 0.02) continue;
+      const media = mediaMap.get(clip.mediaId);
+      if (!media || !media.hasAudio) continue;
+      segments.push({
+        sourcePath: resolveMediaFilePath(media),
+        sourceStart: roundTime(clip.sourceStart + (segStart - clip.timelineStart), 3),
+        duration: roundTime(segEnd - segStart, 3),
+      });
+    }
+    assert(segments.length > 0, '选中视频区间没有可提取的原声音轨。');
+    const totalExtractDur = segments.reduce((s, item) => s + item.duration, 0);
+    assert(totalExtractDur >= 1.95, '选中区间有效有声时长不足 2 秒，无法作为参考音色。');
+
+    const tempOut = join(refVoicesDir, `extract-${randomUUID()}.mp3`);
+    const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+    if (segments.length === 1) {
+      args.push('-ss', segments[0].sourceStart.toFixed(3), '-t', segments[0].duration.toFixed(3), '-i', segments[0].sourcePath);
+      args.push('-vn', '-ac', '1', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '128k', tempOut);
+    } else {
+      const filters = [];
+      for (let i = 0; i < segments.length; i++) {
+        args.push('-ss', segments[i].sourceStart.toFixed(3), '-t', segments[i].duration.toFixed(3), '-i', segments[i].sourcePath);
+        filters.push(`[${i}:a]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=mono[ea${i}]`);
+      }
+      filters.push(`${segments.map((_, i) => `[ea${i}]`).join('')}concat=n=${segments.length}:v=0:a=1[eout]`);
+      args.push('-filter_complex', filters.join(';'), '-map', '[eout]', '-c:a', 'libmp3lame', '-b:a', '128k', tempOut);
+    }
+
+    try {
+      await spawnCapture(ffmpegBin, args, { signal: abort.signal, timeoutMs: 60000 });
+      const head = (await readFile(tempOut)).subarray(0, 32);
+      const name = typeof input.name === 'string' && input.name.trim()
+        ? input.name.trim()
+        : `${project.title || '视频原声'} (${startTime.toFixed(1)}s-${clippedEnd.toFixed(1)}s)`;
+      return await saveRefVoiceFromTempFile(tempOut, head, name, 'extract');
+    } catch (error) {
+      await unlink(tempOut).catch(() => {});
+      throw error;
+    }
+  }
+
   // 统一 HTTP 路由入口：返回 true 表示已处理该请求，false 交给主服务继续路由
   async function handleRequest(req, res, url, { json, jsonBody, serveFile }) {
     const path = url.pathname;
 
     // 1. 静态/流式媒体路由（支持 Range 分片播放与 ?download=1 下载）
     if ((req.method === 'GET' || req.method === 'HEAD') && path.startsWith('/media/editor/')) {
-      const m = path.match(/^\/media\/editor\/(media|dubs|cache|exports)\/([\w.-]{1,200})$/);
+      const m = path.match(/^\/media\/editor\/(media|dubs|cache|exports|ref-voices)\/([\w.-]{1,200})$/);
       if (!m) return false;
       const [, bucket, filename] = m;
       const valid = safeFilename(filename);
       if (!valid) return false;
-      const dirMap = { media: mediaDir, dubs: dubsDir, cache: cacheDir, exports: exportsDir };
+      const dirMap = { media: mediaDir, dubs: dubsDir, cache: cacheDir, exports: exportsDir, 'ref-voices': refVoicesDir };
       // 仅放行项目数据库里实际登记过的文件，防止枚举任意文件
-      const existsInDb = db.projects.some(p => {
-        if (bucket === 'media') return p.media.some(item => item.sourceType === 'upload' && item.filename === valid);
-        if (bucket === 'cache') {
-          return p.media.some(item => item.filmstrip?.filename === valid || item.peaksFilename === valid)
-            || p.dubClips.some(c => c.takes.some(t => t.peaksFilename === valid));
-        }
-        if (bucket === 'dubs') return p.dubClips.some(c => c.takes.some(t => t.filename === valid));
-        if (bucket === 'exports') return p.exports.some(e => e.filename === valid);
-        return false;
-      });
+      const existsInDb = bucket === 'ref-voices'
+        ? db.refVoices.some(v => v.filename === valid)
+        : db.projects.some(p => {
+          if (bucket === 'media') return p.media.some(item => item.sourceType === 'upload' && item.filename === valid);
+          if (bucket === 'cache') {
+            return p.media.some(item => item.filmstrip?.filename === valid || item.peaksFilename === valid)
+              || p.dubClips.some(c => c.takes.some(t => t.peaksFilename === valid));
+          }
+          if (bucket === 'dubs') return p.dubClips.some(c => c.takes.some(t => t.filename === valid));
+          if (bucket === 'exports') return p.exports.some(e => e.filename === valid);
+          return false;
+        });
       if (!existsInDb) return false;
       await serveFile(req, res, join(dirMap[bucket], valid), url.searchParams.has('download'));
       return true;
@@ -1372,6 +1534,70 @@ export async function createEditorService({
 
     if (path === '/api/editor/capabilities' && req.method === 'GET') {
       json(res, 200, await detectCapabilities());
+      return true;
+    }
+
+    if (path === '/api/editor/ref-voices' && req.method === 'GET') {
+      json(res, 200, { refVoices: db.refVoices });
+      return true;
+    }
+
+    if (path === '/api/editor/ref-voices/upload' && req.method === 'POST') {
+      assert(!req.headers['content-length'] || Number(req.headers['content-length']) <= MAX_REF_VOICE_UPLOAD_BYTES, '上传的参考音色文件不能超过 100MB。', 413);
+      const tempPath = join(refVoicesDir, `upload-${randomUUID()}.tmp`);
+      let size = 0;
+      let headBytes = Buffer.alloc(0);
+      try {
+        const inspector = new Transform({
+          transform(chunk, _encoding, callback) {
+            size += chunk.length;
+            if (size > MAX_REF_VOICE_UPLOAD_BYTES) {
+              callback(new EditorError(413, '上传的参考音色文件不能超过 100MB。'));
+              return;
+            }
+            if (headBytes.length < 64) {
+              headBytes = Buffer.concat([headBytes, chunk.subarray(0, 64 - headBytes.length)]);
+            }
+            callback(null, chunk);
+          },
+        });
+        await pipeline(req, inspector, createWriteStream(tempPath, { mode: 0o600 }));
+        assert(size > 0, '上传的文件为空。');
+        let rawName = '我的参考音色';
+        try {
+          const customName = decodeURIComponent(req.headers['x-voice-name'] || '').trim();
+          const fileName = decodeURIComponent(req.headers['x-file-name'] || '').trim();
+          rawName = customName || fileName || rawName;
+        } catch { /* 默认名 */ }
+        const result = await saveRefVoiceFromTempFile(tempPath, headBytes, rawName, 'upload');
+        json(res, 201, result);
+        return true;
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        throw error;
+      }
+    }
+
+    const refVoiceDeleteRoute = path.match(/^\/api\/editor\/ref-voices\/([\w-]+)$/);
+    if (refVoiceDeleteRoute && req.method === 'DELETE') {
+      const refId = refVoiceDeleteRoute[1];
+      const target = db.refVoices.find(v => v.id === refId);
+      assert(target, '未找到该参考音色。', 404);
+      db.refVoices = db.refVoices.filter(v => v.id !== refId);
+      await save();
+      const fname = safeFilename(target.filename);
+      if (fname) await unlink(join(refVoicesDir, fname)).catch(() => {});
+      broadcast({ type: 'ref-voices-updated', refVoices: db.refVoices });
+      json(res, 200, { ok: true, id: refId, refVoices: db.refVoices });
+      return true;
+    }
+
+    const extractRefVoiceRoute = path.match(/^\/api\/editor\/projects\/([\w-]+)\/ref-voices\/extract$/);
+    if (extractRefVoiceRoute && req.method === 'POST') {
+      const project = projectById(extractRefVoiceRoute[1]);
+      const input = await jsonBody(req);
+      const result = await extractRefVoiceFromProject(project, input);
+      json(res, 201, result);
       return true;
     }
 

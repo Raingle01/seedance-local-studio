@@ -141,7 +141,21 @@ export type EditorSelection =
   | { type: 'video'; clipId: string }
   | { type: 'dub'; clipId: string };
 
+export type EditorRefVoice = {
+  id: string;
+  uri: string;
+  name: string;
+  filename: string;
+  url: string;
+  mime: string;
+  size: number;
+  duration: number;
+  source: 'upload' | 'extract';
+  createdAt: string;
+};
+
 export type EditorSseEvent =
   | { type: 'export-progress'; projectId: string; exportId: string; progress: number }
   | { type: 'project-deleted'; projectId: string }
+  | { type: 'ref-voices-updated'; refVoices: EditorRefVoice[] }
   | { type: string; projectId: string; project?: EditorProject };

@@ -22,7 +22,7 @@ export function useVoicePreview() {
     setPlayingUri(null);
   }, []);
 
-  const toggle = useCallback(async (uri: string) => {
+  const toggle = useCallback(async (uri: string, directUrl?: string) => {
     if (!uri) return;
     if (playingUri === uri || loadingUri === uri) {
       stop();
@@ -31,7 +31,7 @@ export function useVoicePreview() {
     stop();
     const seq = ++requestSeqRef.current;
 
-    let url = previewUrlCache.get(uri);
+    let url = directUrl || previewUrlCache.get(uri);
     if (!url) {
       setLoadingUri(uri);
       try {

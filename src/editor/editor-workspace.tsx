@@ -41,6 +41,7 @@ import type {
   EditorCapabilities,
   EditorProject,
   EditorProjectSummary,
+  EditorRefVoice,
   EditorSelection,
   EditorSseEvent,
   ExportRecord,
@@ -82,6 +83,7 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
 
   const [capabilities, setCapabilities] = useState<EditorCapabilities | null>(null);
   const [projects, setProjects] = useState<EditorProjectSummary[]>([]);
+  const [refVoices, setRefVoices] = useState<EditorRefVoice[]>([]);
   const [project, setProject] = useState<EditorProject | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
@@ -162,14 +164,16 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
     (async () => {
       setLoading(true);
       try {
-        const [caps, listData] = await Promise.all([
+        const [caps, listData, refVoiceData] = await Promise.all([
           api<EditorCapabilities>('/api/editor/capabilities'),
           api<{ projects: EditorProjectSummary[] }>('/api/editor/projects'),
+          api<{ refVoices: EditorRefVoice[] }>('/api/editor/ref-voices'),
         ]);
         if (!alive) return;
         setCapabilities(caps);
         const list = listData.projects || [];
         setProjects(list);
+        setRefVoices(refVoiceData.refVoices || []);
 
         if (pendingImportRunId) {
           const run = studio.snapshot.conversations.flatMap(c => c.runs).find(r => r.id === pendingImportRunId);
@@ -268,6 +272,11 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
     const onEditorEvent = (event: Event) => {
       const detail = (event as CustomEvent<EditorSseEvent>).detail;
       if (!detail) return;
+      if (detail.type === 'ref-voices-updated' && 'refVoices' in detail) {
+        setRefVoices(detail.refVoices || []);
+        return;
+      }
+      if (!('projectId' in detail)) return;
       const cur = projectRef.current;
       if (!cur || detail.projectId !== cur.id) {
         if (detail.type === 'project-created' || detail.type === 'project-deleted' || detail.type === 'export-ready') {
@@ -578,16 +587,66 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
     }
   }, [audioEngine, soloPlayingClipId]);
 
-  const handleRegisterVoice = useCallback(async (file: File, description: string) => {
+  const handleUploadRefVoice = useCallback(async (file: File, name: string, alsoRegisterCloud: boolean): Promise<EditorRefVoice | null> => {
     try {
-      const result = await studio.registerVoice(file, description, false);
-      if (!result) return null;
-      return { uri: result.voice.uri, name: result.voice.description || result.voice.filename };
+      const headers: Record<string, string> = {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+      };
+      if (name) headers['X-Voice-Name'] = encodeURIComponent(name);
+      const res = await api<{ voice: EditorRefVoice; trimmed?: boolean; converted?: boolean; refVoices: EditorRefVoice[] }>('/api/editor/ref-voices/upload', {
+        method: 'POST',
+        headers,
+        body: file,
+      });
+      setRefVoices(res.refVoices || []);
+      const notes: string[] = [];
+      if (res.converted) notes.push('已自动转码为标准音频');
+      if (res.trimmed) notes.push('已自动截取前 29.5 秒');
+      toast.success(`参考音色「${res.voice.name}」已就绪${notes.length ? `（${notes.join('，')}）` : ''}`);
+
+      if (alsoRegisterCloud && studio.snapshot.config.hasApiKey) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.wav') || lower.endsWith('.mp3')) {
+          try {
+            await studio.registerVoice(file, name || res.voice.name, false);
+          } catch { /* 本地参考音色已可用，云端注册失败不阻断 */ }
+        }
+      }
+      return res.voice;
     } catch (error) {
       toast.error(errorMessage(error));
       return null;
     }
   }, [studio]);
+
+  const handleExtractRefVoice = useCallback(async (startTime: number, endTime: number, name: string): Promise<EditorRefVoice | null> => {
+    const cur = projectRef.current;
+    if (!cur) return null;
+    if (pendingSaveRef.current) await flushSave();
+    try {
+      const res = await api<{ voice: EditorRefVoice; refVoices: EditorRefVoice[] }>(`/api/editor/projects/${cur.id}/ref-voices/extract`, {
+        method: 'POST',
+        body: { startTime, endTime, name },
+      });
+      setRefVoices(res.refVoices || []);
+      toast.success(`已从视频提取参考音色「${res.voice.name}」（${res.voice.duration.toFixed(1)}s）`);
+      return res.voice;
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return null;
+    }
+  }, [flushSave]);
+
+  const handleDeleteRefVoice = useCallback(async (id: string) => {
+    try {
+      const res = await api<{ refVoices: EditorRefVoice[] }>(`/api/editor/ref-voices/${id}`, { method: 'DELETE' });
+      setRefVoices(res.refVoices || []);
+      toast.success('已删除参考音色');
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }, []);
 
   const handleStartExport = useCallback(async (label: string) => {
     const cur = projectRef.current;
@@ -905,6 +964,7 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
           dubClips={project.dubClips}
           exports={project.exports}
           voices={studio.snapshot.voices || []}
+          refVoices={refVoices}
           hasApiKey={studio.snapshot.config.hasApiKey}
           range={range}
           selection={selection}
@@ -926,7 +986,9 @@ export default function EditorWorkspace({ studio, pendingImportRunId, onConsumeP
           onSoloPreviewDub={handleSoloPreviewDub}
           soloPlayingClipId={soloPlayingClipId}
           onUpdateVideoClip={handleUpdateVideoClip}
-          onRegisterVoice={handleRegisterVoice}
+          onUploadRefVoice={handleUploadRefVoice}
+          onExtractRefVoice={handleExtractRefVoice}
+          onDeleteRefVoice={handleDeleteRefVoice}
           onOpenSettings={() => studio.setSettingsOpen(true)}
           onPreviewExport={setPreviewExport}
           onDeleteExport={handleDeleteExport}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -43,10 +43,12 @@ import {
   getMediaMap,
   roundTime,
 } from '@/editor/timeline-math';
+import { RefVoiceDialog } from '@/editor/ref-voice-dialog';
 import type {
   DubClip,
   DuckingMode,
   EditorMedia,
+  EditorRefVoice,
   EditorSelection,
   ExportRecord,
   TimelineRange,
@@ -75,6 +77,7 @@ type Props = {
   dubClips: DubClip[];
   exports: ExportRecord[];
   voices: RegisteredVoice[];
+  refVoices: EditorRefVoice[];
   hasApiKey: boolean;
   range: TimelineRange | null;
   selection: EditorSelection;
@@ -90,7 +93,9 @@ type Props = {
   onSoloPreviewDub: (clip: DubClip) => Promise<void>;
   soloPlayingClipId: string | null;
   onUpdateVideoClip: (clipId: string, patch: Partial<VideoClip>, commit?: boolean) => void;
-  onRegisterVoice: (file: File, description: string) => Promise<{ uri: string; name: string } | null>;
+  onUploadRefVoice: (file: File, name: string, alsoRegisterCloud: boolean) => Promise<EditorRefVoice | null>;
+  onExtractRefVoice: (start: number, end: number, name: string) => Promise<EditorRefVoice | null>;
+  onDeleteRefVoice: (id: string) => Promise<void>;
   onOpenSettings: () => void;
   onPreviewExport: (exp: ExportRecord) => void;
   onDeleteExport: (exportId: string) => Promise<void>;
@@ -111,6 +116,7 @@ export function DubbingPanel({
   dubClips,
   exports,
   voices,
+  refVoices,
   hasApiKey,
   range,
   selection,
@@ -126,7 +132,9 @@ export function DubbingPanel({
   onSoloPreviewDub,
   soloPlayingClipId,
   onUpdateVideoClip,
-  onRegisterVoice,
+  onUploadRefVoice,
+  onExtractRefVoice,
+  onDeleteRefVoice,
   onOpenSettings,
   onPreviewExport,
   onDeleteExport,
@@ -142,14 +150,11 @@ export function DubbingPanel({
   const [duckingLevel, setDuckingLevel] = useState(0.2);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [registeringVoice, setRegisteringVoice] = useState(false);
-  const [newVoiceDesc, setNewVoiceDesc] = useState('');
-  const [showRegisterBox, setShowRegisterBox] = useState(false);
+  const [refVoiceDialogOpen, setRefVoiceDialogOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceQuery, setVoiceQuery] = useState('');
   const [startInput, setStartInput] = useState('0');
   const [endInput, setEndInput] = useState('3');
-  const voiceFileRef = useRef<HTMLInputElement>(null);
   const voicePreview = useVoicePreview();
 
   const layout = useMemo(() => computeTimelineLayout(videoClips), [videoClips]);
@@ -180,13 +185,29 @@ export function DubbingPanel({
   // 有新的导出开始时自动高亮导出角标
   const exportingCount = exports.filter(e => e.status === 'exporting').length;
 
+  // 若当前选中的本地参考音色被删除，自动回退到首个预置音色
+  useEffect(() => {
+    if (voiceUri.startsWith('local-ref://') && !refVoices.some(v => v.uri === voiceUri)) {
+      setVoiceUri(`speaker://${PRESET_VOICES[0].id}`);
+    }
+  }, [refVoices, voiceUri]);
+
   const voiceOptions = useMemo(() => {
     const q = voiceQuery.trim().toLowerCase();
+    const uploaded = refVoices
+      .map(v => ({
+        id: v.id,
+        uri: v.uri,
+        url: v.url,
+        name: v.name,
+        subtitle: `${v.duration.toFixed(1)}s · ${v.source === 'extract' ? '从视频提取' : '本地上传参考音频'}`,
+      }))
+      .filter(v => !q || v.name.toLowerCase().includes(q) || v.subtitle.toLowerCase().includes(q));
     const custom = voices
       .map(v => ({
         uri: v.uri,
         name: v.description ? v.description.slice(0, 18) : v.filename,
-        subtitle: v.description || '已注册自有克隆音色',
+        subtitle: v.description || '已注册云端克隆音色',
         badge: '已注册',
       }))
       .filter(v => !q || v.name.toLowerCase().includes(q) || v.subtitle.toLowerCase().includes(q));
@@ -199,22 +220,28 @@ export function DubbingPanel({
         badge: v.category,
       }))
       .filter(v => !q || v.name.toLowerCase().includes(q) || v.subtitle.toLowerCase().includes(q) || v.uri.toLowerCase().includes(q));
-    return { custom, presets };
-  }, [voices, voiceQuery]);
+    return { uploaded, custom, presets };
+  }, [refVoices, voices, voiceQuery]);
+
+  const selectedRefVoice = useMemo(() => refVoices.find(v => v.uri === voiceUri) || null, [refVoices, voiceUri]);
 
   const selectedVoiceDisplay = useMemo(() => {
+    if (selectedRefVoice) return `${selectedRefVoice.name} · 我的参考音色`;
     const custom = voices.find(v => v.uri === voiceUri);
     if (custom) return `${custom.description ? custom.description.slice(0, 18) : custom.filename} · 已注册`;
     const preset = PRESET_VOICES.find(v => `speaker://${v.id}` === voiceUri);
     return preset ? `${preset.name} · ${preset.category}` : '选择音色';
-  }, [voiceUri, voices]);
+  }, [selectedRefVoice, voiceUri, voices]);
 
   const selectedVoiceName = useMemo(() => {
+    if (selectedRefVoice) return selectedRefVoice.name;
     const custom = voices.find(v => v.uri === voiceUri);
     if (custom) return custom.description ? custom.description.slice(0, 20) : custom.filename;
     const preset = PRESET_VOICES.find(v => `speaker://${v.id}` === voiceUri);
     return preset?.name || '默认音色';
-  }, [voiceUri, voices]);
+  }, [selectedRefVoice, voiceUri, voices]);
+
+  const hasVideoAudio = useMemo(() => layout.items.some(c => mediaMap.get(c.mediaId)?.hasAudio), [layout.items, mediaMap]);
 
   const activeRange = useMemo<TimelineRange>(() => {
     if (range && range.end > range.start) return range;
@@ -322,21 +349,6 @@ export function DubbingPanel({
       }
     } finally {
       setSubmitting(false);
-    }
-  }
-
-  async function handleRegisterVoiceFile(file: File) {
-    if (registeringVoice) return;
-    setRegisteringVoice(true);
-    try {
-      const res = await onRegisterVoice(file, newVoiceDesc);
-      if (res) {
-        setVoiceUri(res.uri);
-        setNewVoiceDesc('');
-        setShowRegisterBox(false);
-      }
-    } finally {
-      setRegisteringVoice(false);
     }
   }
 
@@ -719,17 +731,18 @@ export function DubbingPanel({
                   />
                 </div>
 
-                {/* 音色选择 + 快捷克隆音色注册 */}
+                {/* 音色选择 + 上传参考音色 */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <Label htmlFor="editor-voice-select" className="text-xs font-medium">选择音色</Label>
                     <button
+                      id="editor-upload-ref-voice-btn"
                       type="button"
-                      onClick={() => setShowRegisterBox(v => !v)}
-                      className="inline-flex items-center gap-1 text-[10px] text-primary hover:underline"
+                      onClick={() => setRefVoiceDialogOpen(true)}
+                      className="inline-flex items-center gap-1 text-[10px] font-medium text-primary hover:underline"
                     >
                       <Upload className="size-3" />
-                      {showRegisterBox ? '收起注册' : '注册克隆音色'}
+                      上传参考音色
                     </button>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -756,7 +769,7 @@ export function DubbingPanel({
                         collisionPadding={12}
                         className="w-[var(--radix-popover-trigger-width)] min-w-[290px] overflow-hidden border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
                       >
-                        <div className="border-b border-border/60 p-1.5">
+                        <div className="space-y-1.5 border-b border-border/60 p-1.5">
                           <div className="relative">
                             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
                             <input
@@ -767,11 +780,75 @@ export function DubbingPanel({
                               className="h-7 w-full rounded bg-background/60 pl-7 pr-2 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/70"
                             />
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => { setVoiceOpen(false); setRefVoiceDialogOpen(true); }}
+                            className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-dashed border-primary/40 bg-primary/8 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15"
+                          >
+                            <Upload className="size-3" />
+                            上传自己的参考音色（音频 / 视频提取）
+                          </button>
                         </div>
                         <div className="max-h-64 overflow-y-auto p-1">
+                          {voiceOptions.uploaded.length > 0 ? (
+                            <div className="pb-1">
+                              <div className="px-2 py-1.5 text-[10px] font-medium text-primary/90">我上传的参考音色</div>
+                              {voiceOptions.uploaded.map(v => {
+                                const selected = v.uri === voiceUri;
+                                const isLoading = voicePreview.loadingUri === v.uri;
+                                const isPlaying = voicePreview.playingUri === v.uri;
+                                return (
+                                  <div
+                                    key={v.uri}
+                                    className={cn(
+                                      'flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors',
+                                      selected ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                                    )}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => { setVoiceUri(v.uri); setVoiceOpen(false); }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate font-medium">{v.name}</span>
+                                        <span className="block truncate text-[10px] text-muted-foreground">{v.subtitle}</span>
+                                      </span>
+                                      {selected ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title={isPlaying ? '停止试听' : '试听原声（0 费用秒播）'}
+                                      aria-label={isPlaying ? `停止试听 ${v.name}` : `试听 ${v.name}`}
+                                      onClick={e => { e.stopPropagation(); void voicePreview.toggle(v.uri, v.url); }}
+                                      className={cn(
+                                        'flex size-6 shrink-0 items-center justify-center rounded-full border transition-colors',
+                                        isPlaying
+                                          ? 'border-primary/60 bg-primary/20 text-primary'
+                                          : 'border-border/70 bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-primary',
+                                      )}
+                                    >
+                                      {isLoading ? <LoaderCircle className="size-3 animate-spin" /> : isPlaying ? <Square className="size-2.5 fill-current" /> : <Play className="ml-0.5 size-2.5 fill-current" />}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="删除该参考音色"
+                                      aria-label={`删除 ${v.name}`}
+                                      onClick={e => { e.stopPropagation(); void onDeleteRefVoice(v.id); }}
+                                      className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:bg-destructive/15 hover:text-destructive"
+                                    >
+                                      <Trash2 className="size-3" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                              <Separator className="my-1 bg-border/60" />
+                            </div>
+                          ) : null}
+
                           {voiceOptions.custom.length > 0 ? (
                             <div className="pb-1">
-                              <div className="px-2 py-1.5 text-[10px] font-medium text-muted-foreground">我的已注册克隆音色</div>
+                              <div className="px-2 py-1.5 text-[10px] font-medium text-muted-foreground">我的已注册云端音色</div>
                               {voiceOptions.custom.map(v => {
                                 const selected = v.uri === voiceUri;
                                 const isLoading = voicePreview.loadingUri === v.uri;
@@ -862,7 +939,7 @@ export function DubbingPanel({
                             </div>
                           ) : null}
 
-                          {voiceOptions.custom.length === 0 && voiceOptions.presets.length === 0 ? (
+                          {voiceOptions.uploaded.length === 0 && voiceOptions.custom.length === 0 && voiceOptions.presets.length === 0 ? (
                             <p className="py-6 text-center text-[11px] text-muted-foreground">没有找到匹配的音色</p>
                           ) : null}
                         </div>
@@ -874,7 +951,7 @@ export function DubbingPanel({
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => void voicePreview.toggle(voiceUri)}
+                      onClick={() => void voicePreview.toggle(voiceUri, selectedRefVoice?.url)}
                       title={voicePreview.playingUri === voiceUri ? '停止试听' : '试听当前选中音色'}
                       className={cn(
                         'h-9 shrink-0 gap-1 border-input bg-background/50 px-2.5 text-[11px] shadow-none',
@@ -891,42 +968,6 @@ export function DubbingPanel({
                       <span>{voicePreview.loadingUri === voiceUri ? '生成中' : voicePreview.playingUri === voiceUri ? '停止' : '试听'}</span>
                     </Button>
                   </div>
-
-                  {showRegisterBox ? (
-                    <div className="space-y-2 rounded-md border border-border/80 bg-background/50 p-2.5">
-                      <p className="text-[10px] leading-4 text-muted-foreground">
-                        上传 2–30 秒清晰人声（WAV / MP3）到方舟永久注册为自有克隆音色，全工作台复用。
-                      </p>
-                      <Input
-                        value={newVoiceDesc}
-                        onChange={e => setNewVoiceDesc(e.target.value)}
-                        placeholder="音色备注名（如：男主旁白）"
-                        className="h-7 bg-background text-xs"
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        disabled={registeringVoice}
-                        onClick={() => voiceFileRef.current?.click()}
-                        className="h-7 w-full gap-1.5 text-[11px]"
-                      >
-                        {registeringVoice ? <LoaderCircle className="size-3 animate-spin" /> : <Upload className="size-3" />}
-                        {registeringVoice ? '注册音色中…' : '选择音频文件并注册'}
-                      </Button>
-                      <input
-                        ref={voiceFileRef}
-                        type="file"
-                        accept="audio/wav,audio/mpeg,.wav,.mp3"
-                        hidden
-                        onChange={e => {
-                          const f = e.target.files?.[0];
-                          if (f) void handleRegisterVoiceFile(f);
-                          e.target.value = '';
-                        }}
-                      />
-                    </div>
-                  ) : null}
                 </div>
 
                 {/* 原声混合方式（新建模式） */}
@@ -1212,6 +1253,23 @@ export function DubbingPanel({
           )}
         </div>
       </ScrollArea>
+
+      <RefVoiceDialog
+        open={refVoiceDialogOpen}
+        onOpenChange={setRefVoiceDialogOpen}
+        refVoices={refVoices}
+        selectedVoiceUri={voiceUri}
+        activeRange={layout.totalDuration > 0 ? activeRange : null}
+        hasVideoAudio={hasVideoAudio}
+        hasApiKey={hasApiKey}
+        previewPlayingUri={voicePreview.playingUri}
+        previewLoadingUri={voicePreview.loadingUri}
+        onPreviewToggle={(uri, directUrl) => void voicePreview.toggle(uri, directUrl)}
+        onSelectVoice={setVoiceUri}
+        onUploadRefVoice={onUploadRefVoice}
+        onExtractRefVoice={onExtractRefVoice}
+        onDeleteRefVoice={onDeleteRefVoice}
+      />
     </aside>
   );
 }

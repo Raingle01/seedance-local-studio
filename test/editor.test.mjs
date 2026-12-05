@@ -382,3 +382,107 @@ test('音色试听：预置音色按需生成并永久本地缓存（并发去�
   }
 });
 
+test('上传自己的参考音色：支持音频直接上传、视频自动提取转码、从选区提取原声、用参考音色配音及删除清理', async () => {
+  const mp4Bytes = await makeTestMp4(3.2, true);
+  const shortWav = wav(1.0, 16000);
+  const goodWav = wav(3.0, 16000);
+  const f = await fixture({ video: mp4Bytes, audio: goodWav, audioDelay: 20 });
+  try {
+    // 1. 短于 2 秒的参考音色应被拒绝
+    const tooShort = await fetch(`${f.base}/api/editor/ref-voices/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'X-File-Name': encodeURIComponent('short.wav') },
+      body: shortWav,
+    });
+    assert.equal(tooShort.status, 400);
+
+    // 2. 上传 3 秒合规 WAV 参考音色（零转码直存）
+    const upWav = await fetch(`${f.base}/api/editor/ref-voices/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-File-Name': encodeURIComponent('my_narrator.wav'),
+        'X-Voice-Name': encodeURIComponent('我的专属旁白'),
+      },
+      body: goodWav,
+    });
+    assert.equal(upWav.status, 201);
+    const wavData = await upWav.json();
+    assert.equal(wavData.voice.name, '我的专属旁白');
+    assert.equal(wavData.converted, false);
+    assert.equal(wavData.trimmed, false);
+    assert.match(wavData.voice.uri, /^local-ref:\/\//);
+
+    // 可直接 0 费用试听原声
+    const playRes = await fetch(`${f.base}${wavData.voice.url}`);
+    assert.equal(playRes.status, 200);
+    assert.equal((await playRes.arrayBuffer()).byteLength, goodWav.length);
+
+    // 3. 上传 MP4 视频文件自动提取人声转码为 MP3 参考音色
+    const upVideo = await fetch(`${f.base}/api/editor/ref-voices/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'video/mp4',
+        'X-File-Name': encodeURIComponent('interview.mp4'),
+      },
+      body: mp4Bytes,
+    });
+    assert.equal(upVideo.status, 201);
+    const vidVoiceData = await upVideo.json();
+    assert.equal(vidVoiceData.converted, true);
+    assert.ok(vidVoiceData.voice.filename.endsWith('.mp3'));
+
+    // 4. 在剪辑项目中使用上传的 local-ref:// 参考音色生成段落配音，验证以 Base64 reference_audio 发往方舟
+    const proj = await request(f.base, '/api/editor/projects', { title: '参考音色配音测试' });
+    const projectId = proj.data.id;
+    const mediaUp = await fetch(`${f.base}/api/editor/projects/${projectId}/media/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('clip.mp4') },
+      body: mp4Bytes,
+    });
+    assert.equal(mediaUp.status, 201);
+
+    const dubRes = await request(f.base, `/api/editor/projects/${projectId}/dub`, {
+      startTime: 0.2,
+      endTime: 2.5,
+      text: '这是使用我上传的参考音色生成的配音。',
+      voiceUri: wavData.voice.uri,
+      voiceName: wavData.voice.name,
+    });
+    assert.equal(dubRes.status, 202);
+    const dubbed = await waitForProject(
+      f.base,
+      projectId,
+      p => p.dubClips.some(c => c.id === dubRes.data.clip.id && c.status === 'ready'),
+    );
+    assert.equal(dubbed.dubClips[0].takes[0].voiceUri, wavData.voice.uri);
+    const arkCall = f.calls.find(c => c.path === '/api/v3/contents/generations');
+    assert.ok(arkCall);
+    const refPart = arkCall.body.content.find(item => item.role === 'reference_audio');
+    assert.ok(refPart?.audio_url?.url?.startsWith('data:audio/wav;base64,'));
+
+    // 5. 从当前项目视频的 0.2s–2.6s 选区一键提取原声作为参考音色
+    const extracted = await request(f.base, `/api/editor/projects/${projectId}/ref-voices/extract`, {
+      startTime: 0.2,
+      endTime: 2.6,
+      name: '主角原声切片',
+    });
+    assert.equal(extracted.status, 201);
+    assert.equal(extracted.data.voice.source, 'extract');
+    assert.equal(extracted.data.voice.name, '主角原声切片');
+    assert.ok(extracted.data.voice.duration >= 2.0);
+
+    // 6. 重启后参考音色列表持久化，删除后彻底清理磁盘文件
+    await f.restart();
+    const listAfter = await (await fetch(`${f.base}/api/editor/ref-voices`)).json();
+    assert.equal(listAfter.refVoices.length, 3);
+
+    const delRef = await request(f.base, `/api/editor/ref-voices/${wavData.voice.id}`, undefined, 'DELETE');
+    assert.equal(delRef.status, 200);
+    const afterDelPlay = await fetch(`${f.base}${wavData.voice.url}`);
+    assert.equal(afterDelPlay.status, 404);
+  } finally {
+    await f.close();
+  }
+});
+
