@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, LoaderCircle, Mic, Plus, Search, Sparkles, Trash2, Upload } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, ExternalLink, LoaderCircle, Mic, Play, Plus, Search, Sparkles, Square, Trash2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { PRESET_VOICES } from '../../public/models.js';
 import { Badge } from '@/components/ui/badge';
@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useVoicePreview } from '@/hooks/use-voice-preview';
 import { errorMessage, isAudioAsset, isVoiceAsset } from '@/lib/studio';
 import { cn } from '@/lib/utils';
 import type { Studio } from '@/hooks/use-studio';
@@ -30,6 +31,11 @@ export function VoicePickerDialog({ open, onOpenChange, studio }: Props) {
   const [manualId, setManualId] = useState('');
   const [manualName, setManualName] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
+  const voicePreview = useVoicePreview();
+
+  useEffect(() => {
+    if (!open) voicePreview.stop();
+  }, [open, voicePreview.stop]);
 
   const voices = studio.snapshot.voices || [];
   const usedSlots = studio.draft.assets.filter(a => isAudioAsset(a) || isVoiceAsset(a)).length;
@@ -171,6 +177,8 @@ export function VoicePickerDialog({ open, onOpenChange, studio }: Props) {
                   const uri = `speaker://${voice.id}`;
                   const added = addedUris.has(uri);
                   const busy = addingUri === uri;
+                  const previewLoading = voicePreview.loadingUri === uri;
+                  const previewPlaying = voicePreview.playingUri === uri;
                   return (
                     <div key={voice.id} className={cn('flex items-start justify-between gap-2.5 rounded-lg border p-3 transition-colors', added ? 'border-primary/45 bg-primary/5' : 'border-border/80 bg-background/40 hover:border-border')}>
                       <div className="min-w-0 flex-1 space-y-1">
@@ -181,17 +189,30 @@ export function VoicePickerDialog({ open, onOpenChange, studio }: Props) {
                         <p className="line-clamp-1 text-[11px] text-muted-foreground">{voice.description}</p>
                         <p className="truncate font-mono text-[9px] text-muted-foreground/70">{voice.id}</p>
                       </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={added ? 'secondary' : 'outline'}
-                        disabled={added || remaining === 0 || Boolean(addingUri)}
-                        className="h-7 shrink-0 gap-1 px-2.5 text-[10px]"
-                        onClick={() => void handleAddVoice(uri, voice.name, voice.description)}
-                      >
-                        {busy ? <LoaderCircle className="size-3 animate-spin" /> : added ? <Check className="size-3 text-primary" /> : <Plus className="size-3" />}
-                        {added ? '已添加' : '引用'}
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="outline"
+                          title={previewPlaying ? '停止试听' : '试听音色（首次生成后本地永久缓存）'}
+                          aria-label={previewPlaying ? `停止试听 ${voice.name}` : `试听 ${voice.name}`}
+                          onClick={() => void voicePreview.toggle(uri)}
+                          className={cn('size-7 shrink-0', previewPlaying && 'border-primary/50 bg-primary/15 text-primary')}
+                        >
+                          {previewLoading ? <LoaderCircle className="size-3 animate-spin" /> : previewPlaying ? <Square className="size-2.5 fill-current" /> : <Play className="ml-0.5 size-3 fill-current" />}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={added ? 'secondary' : 'outline'}
+                          disabled={added || remaining === 0 || Boolean(addingUri)}
+                          className="h-7 shrink-0 gap-1 px-2.5 text-[10px]"
+                          onClick={() => void handleAddVoice(uri, voice.name, voice.description)}
+                        >
+                          {busy ? <LoaderCircle className="size-3 animate-spin" /> : added ? <Check className="size-3 text-primary" /> : <Plus className="size-3" />}
+                          {added ? '已添加' : '引用'}
+                        </Button>
+                      </div>
                     </div>
                   );
                 })}
@@ -265,6 +286,17 @@ export function VoicePickerDialog({ open, onOpenChange, studio }: Props) {
                           <p className="truncate font-mono text-[10px] text-muted-foreground/80">{voice.uri}</p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="icon"
+                            className={cn('size-7', voicePreview.playingUri === voice.uri && 'border-primary/50 bg-primary/15 text-primary')}
+                            title={voicePreview.playingUri === voice.uri ? '停止试听' : '试听该音色'}
+                            aria-label={voicePreview.playingUri === voice.uri ? `停止试听 ${voice.description || voice.filename}` : `试听 ${voice.description || voice.filename}`}
+                            onClick={() => void voicePreview.toggle(voice.uri)}
+                          >
+                            {voicePreview.loadingUri === voice.uri ? <LoaderCircle className="size-3 animate-spin" /> : voicePreview.playingUri === voice.uri ? <Square className="size-2.5 fill-current" /> : <Play className="ml-0.5 size-3 fill-current" />}
+                          </Button>
                           <Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground" title="复制 file:// URI" onClick={() => void copyText(voice.uri)}>
                             <Copy className="size-3.5" />
                           </Button>

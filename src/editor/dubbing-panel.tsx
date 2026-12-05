@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Download,
   Film,
   Gauge,
@@ -12,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Sliders,
   Sparkles,
   Square,
@@ -26,10 +28,11 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
+import { useVoicePreview } from '@/hooks/use-voice-preview';
 import {
   clamp,
   computeTimelineLayout,
@@ -142,9 +145,12 @@ export function DubbingPanel({
   const [registeringVoice, setRegisteringVoice] = useState(false);
   const [newVoiceDesc, setNewVoiceDesc] = useState('');
   const [showRegisterBox, setShowRegisterBox] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceQuery, setVoiceQuery] = useState('');
   const [startInput, setStartInput] = useState('0');
   const [endInput, setEndInput] = useState('3');
   const voiceFileRef = useRef<HTMLInputElement>(null);
+  const voicePreview = useVoicePreview();
 
   const layout = useMemo(() => computeTimelineLayout(videoClips), [videoClips]);
   const mediaMap = useMemo(() => getMediaMap(media), [media]);
@@ -175,18 +181,33 @@ export function DubbingPanel({
   const exportingCount = exports.filter(e => e.status === 'exporting').length;
 
   const voiceOptions = useMemo(() => {
-    const custom = voices.map(v => ({
-      uri: v.uri,
-      name: v.description ? `${v.description.slice(0, 18)} (已注册)` : `${v.filename} (已注册)`,
-      group: '我的克隆音色',
-    }));
-    const presets = PRESET_VOICES.map(v => ({
-      uri: `speaker://${v.id}`,
-      name: `${v.name} · ${v.category}`,
-      group: '精选预置音色',
-    }));
+    const q = voiceQuery.trim().toLowerCase();
+    const custom = voices
+      .map(v => ({
+        uri: v.uri,
+        name: v.description ? v.description.slice(0, 18) : v.filename,
+        subtitle: v.description || '已注册自有克隆音色',
+        badge: '已注册',
+      }))
+      .filter(v => !q || v.name.toLowerCase().includes(q) || v.subtitle.toLowerCase().includes(q));
+    const presets = PRESET_VOICES
+      .map(v => ({
+        uri: `speaker://${v.id}`,
+        name: `${v.name} · ${v.category}`,
+        shortName: v.name,
+        subtitle: v.description,
+        badge: v.category,
+      }))
+      .filter(v => !q || v.name.toLowerCase().includes(q) || v.subtitle.toLowerCase().includes(q) || v.uri.toLowerCase().includes(q));
     return { custom, presets };
-  }, [voices]);
+  }, [voices, voiceQuery]);
+
+  const selectedVoiceDisplay = useMemo(() => {
+    const custom = voices.find(v => v.uri === voiceUri);
+    if (custom) return `${custom.description ? custom.description.slice(0, 18) : custom.filename} · 已注册`;
+    const preset = PRESET_VOICES.find(v => `speaker://${v.id}` === voiceUri);
+    return preset ? `${preset.name} · ${preset.category}` : '选择音色';
+  }, [voiceUri, voices]);
 
   const selectedVoiceName = useMemo(() => {
     const custom = voices.find(v => v.uri === voiceUri);
@@ -711,46 +732,165 @@ export function DubbingPanel({
                       {showRegisterBox ? '收起注册' : '注册克隆音色'}
                     </button>
                   </div>
-                  <Select value={voiceUri} onValueChange={setVoiceUri}>
-                    <SelectTrigger
-                      id="editor-voice-select"
-                      aria-label="选择音色"
-                      className="h-9 gap-2 bg-background/50 text-xs shadow-none focus:ring-ring/50"
+                  <div className="flex items-center gap-1.5">
+                    <Popover open={voiceOpen} onOpenChange={open => { setVoiceOpen(open); if (!open) setVoiceQuery(''); }}>
+                      <PopoverTrigger asChild>
+                        <button
+                          id="editor-voice-select"
+                          type="button"
+                          role="combobox"
+                          aria-expanded={voiceOpen}
+                          aria-label="选择音色"
+                          className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-md border border-input bg-background/50 px-3 py-2 text-xs text-foreground shadow-none outline-none transition-colors hover:bg-background/70 focus-visible:ring-1 focus-visible:ring-ring/50"
+                        >
+                          <span className="flex min-w-0 flex-1 items-center gap-2 truncate">
+                            <Mic className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="truncate">{selectedVoiceDisplay}</span>
+                          </span>
+                          <ChevronDown className={cn('size-4 shrink-0 opacity-50 transition-transform', voiceOpen && 'rotate-180')} />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="start"
+                        sideOffset={5}
+                        collisionPadding={12}
+                        className="w-[var(--radix-popover-trigger-width)] min-w-[290px] overflow-hidden border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+                      >
+                        <div className="border-b border-border/60 p-1.5">
+                          <div className="relative">
+                            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                            <input
+                              type="text"
+                              value={voiceQuery}
+                              onChange={e => setVoiceQuery(e.target.value)}
+                              placeholder="搜索音色名或风格，点击右侧 ▶ 直接试听…"
+                              className="h-7 w-full rounded bg-background/60 pl-7 pr-2 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/70"
+                            />
+                          </div>
+                        </div>
+                        <div className="max-h-64 overflow-y-auto p-1">
+                          {voiceOptions.custom.length > 0 ? (
+                            <div className="pb-1">
+                              <div className="px-2 py-1.5 text-[10px] font-medium text-muted-foreground">我的已注册克隆音色</div>
+                              {voiceOptions.custom.map(v => {
+                                const selected = v.uri === voiceUri;
+                                const isLoading = voicePreview.loadingUri === v.uri;
+                                const isPlaying = voicePreview.playingUri === v.uri;
+                                return (
+                                  <div
+                                    key={v.uri}
+                                    className={cn(
+                                      'flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors',
+                                      selected ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                                    )}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => { setVoiceUri(v.uri); setVoiceOpen(false); }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate font-medium">{v.name}</span>
+                                        <span className="block truncate text-[10px] text-muted-foreground">{v.subtitle}</span>
+                                      </span>
+                                      {selected ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title={isPlaying ? '停止试听' : '试听音色（首次生成后本地缓存秒播）'}
+                                      aria-label={isPlaying ? `停止试听 ${v.name}` : `试听 ${v.name}`}
+                                      onClick={e => { e.stopPropagation(); void voicePreview.toggle(v.uri); }}
+                                      className={cn(
+                                        'flex size-6 shrink-0 items-center justify-center rounded-full border transition-colors',
+                                        isPlaying
+                                          ? 'border-primary/60 bg-primary/20 text-primary'
+                                          : 'border-border/70 bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-primary',
+                                      )}
+                                    >
+                                      {isLoading ? <LoaderCircle className="size-3 animate-spin" /> : isPlaying ? <Square className="size-2.5 fill-current" /> : <Play className="ml-0.5 size-2.5 fill-current" />}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                              <Separator className="my-1 bg-border/60" />
+                            </div>
+                          ) : null}
+
+                          {voiceOptions.presets.length > 0 ? (
+                            <div>
+                              <div className="px-2 py-1.5 text-[10px] font-medium text-muted-foreground">豆包 2.0 精选预置音色</div>
+                              {voiceOptions.presets.map(v => {
+                                const selected = v.uri === voiceUri;
+                                const isLoading = voicePreview.loadingUri === v.uri;
+                                const isPlaying = voicePreview.playingUri === v.uri;
+                                return (
+                                  <div
+                                    key={v.uri}
+                                    className={cn(
+                                      'flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors',
+                                      selected ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                                    )}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => { setVoiceUri(v.uri); setVoiceOpen(false); }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate">{v.name}</span>
+                                        <span className="block truncate text-[10px] text-muted-foreground">{v.subtitle}</span>
+                                      </span>
+                                      {selected ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title={isPlaying ? '停止试听' : '试听音色（首次生成后本地缓存秒播）'}
+                                      aria-label={isPlaying ? `停止试听 ${v.shortName}` : `试听 ${v.shortName}`}
+                                      onClick={e => { e.stopPropagation(); void voicePreview.toggle(v.uri); }}
+                                      className={cn(
+                                        'flex size-6 shrink-0 items-center justify-center rounded-full border transition-colors',
+                                        isPlaying
+                                          ? 'border-primary/60 bg-primary/20 text-primary'
+                                          : 'border-border/70 bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-primary',
+                                      )}
+                                    >
+                                      {isLoading ? <LoaderCircle className="size-3 animate-spin" /> : isPlaying ? <Square className="size-2.5 fill-current" /> : <Play className="ml-0.5 size-2.5 fill-current" />}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+
+                          {voiceOptions.custom.length === 0 && voiceOptions.presets.length === 0 ? (
+                            <p className="py-6 text-center text-[11px] text-muted-foreground">没有找到匹配的音色</p>
+                          ) : null}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+
+                    <Button
+                      id="editor-voice-preview-btn"
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void voicePreview.toggle(voiceUri)}
+                      title={voicePreview.playingUri === voiceUri ? '停止试听' : '试听当前选中音色'}
+                      className={cn(
+                        'h-9 shrink-0 gap-1 border-input bg-background/50 px-2.5 text-[11px] shadow-none',
+                        voicePreview.playingUri === voiceUri && 'border-primary/50 bg-primary/15 text-primary',
+                      )}
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-2 [&>span]:truncate">
-                        <Mic className="size-3.5 shrink-0 text-muted-foreground" />
-                        <SelectValue placeholder="选择音色" />
-                      </div>
-                    </SelectTrigger>
-                    <SelectContent
-                      position="popper"
-                      sideOffset={5}
-                      collisionPadding={12}
-                      className="max-h-[min(18rem,var(--radix-select-content-available-height))] min-w-[var(--radix-select-trigger-width)] border-border/80 p-1 shadow-xl"
-                    >
-                      {voiceOptions.custom.length > 0 ? (
-                        <>
-                          <SelectGroup>
-                            <SelectLabel className="px-2 py-2 text-[10px] font-medium text-muted-foreground">我的已注册克隆音色</SelectLabel>
-                            {voiceOptions.custom.map(v => (
-                              <SelectItem key={v.uri} value={v.uri} className="cursor-pointer rounded-md py-2 text-xs">
-                                {v.name}
-                              </SelectItem>
-                            ))}
-                          </SelectGroup>
-                          <SelectSeparator className="my-1 bg-border/60" />
-                        </>
-                      ) : null}
-                      <SelectGroup>
-                        <SelectLabel className="px-2 py-2 text-[10px] font-medium text-muted-foreground">豆包 2.0 精选预置音色</SelectLabel>
-                        {voiceOptions.presets.map(v => (
-                          <SelectItem key={v.uri} value={v.uri} className="cursor-pointer rounded-md py-2 text-xs">
-                            {v.name}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
+                      {voicePreview.loadingUri === voiceUri ? (
+                        <LoaderCircle className="size-3.5 animate-spin text-primary" />
+                      ) : voicePreview.playingUri === voiceUri ? (
+                        <Square className="size-3 fill-current text-primary" />
+                      ) : (
+                        <Volume2 className="size-3.5 text-primary" />
+                      )}
+                      <span>{voicePreview.loadingUri === voiceUri ? '生成中' : voicePreview.playingUri === voiceUri ? '停止' : '试听'}</span>
+                    </Button>
+                  </div>
 
                   {showRegisterBox ? (
                     <div className="space-y-2 rounded-md border border-border/80 bg-background/50 p-2.5">

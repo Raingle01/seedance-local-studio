@@ -640,7 +640,7 @@ export function validateAudioGeneration(input, uploads, spec = AUDIO_MODELS[0], 
 }
 
 export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000, audioTimeout = 900000 } = {}) {
-  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios')]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios'), join(dataDir, 'voice-previews')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
   const db = await loadJSON(dbPath, { conversations: [], uploads: [], folders: [], voices: [] });
@@ -666,6 +666,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const referencingImages = new Map();
   const referencingVideos = new Map();
   const referencingAudios = new Map();
+  const previewingVoices = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
   const abort = new AbortController();
@@ -846,6 +847,68 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   }
   function allRuns() { return db.conversations.flatMap(c => c.runs); }
   function runById(id) { const run = allRuns().find(r => r.id === id); assert(run, '没有找到这个任务。', 404); return run; }
+  const voicePreviewBaseName = uri => `voice-${createHash('sha256').update(uri).digest('hex').slice(0, 24)}`;
+  async function findCachedVoicePreview(uri) {
+    const base = voicePreviewBaseName(uri);
+    for (const ext of ['mp3', 'wav']) {
+      const filename = `${base}.${ext}`;
+      try {
+        const info = await stat(join(dataDir, 'voice-previews', filename));
+        if (info.size > 0) return { filename, url: `/media/voice-previews/${filename}` };
+      } catch { /* 继续检查 */ }
+    }
+    return null;
+  }
+  async function getOrCreateVoicePreview(uri) {
+    assert(isValidVoiceUri(uri), '音色 ID 格式不正确，仅支持 speaker:// 或 file:// 音色试听。');
+    const cached = await findCachedVoicePreview(uri);
+    if (cached) return { uri, url: cached.url, cached: true };
+    assert(key(), '首次试听该音色需要生成约 2 秒音频样本，请先在工作台设置中填写 ARK API Key。', 401);
+    const inflight = previewingVoices.get(uri);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const again = await findCachedVoicePreview(uri);
+      if (again) return { uri, url: again.url, cached: true };
+      const isEnglish = /^speaker:\/\/en_/i.test(uri);
+      const sampleText = isEnglish
+        ? '请使用@音频1的音色自然朗读：Hello, welcome to Studio. This is how my voice sounds.'
+        : '请使用@音频1的音色自然流畅地朗读：你好，欢迎使用即刻工作台，这是我的声音效果。';
+      const payload = {
+        model: DEFAULT_AUDIO_MODEL,
+        content: [
+          { type: 'text', text: sampleText },
+          { type: 'audio_url', audio_url: { url: uri }, role: 'reference_audio' },
+        ],
+        output_format: 'mp3',
+        audio_config: { sample_rate: 24000 },
+        watermark: false,
+      };
+      const result = await ark('/contents/generations', 'POST', payload, Math.min(audioTimeout, 120000));
+      if (result.error) {
+        throw new AppError(422, clean(result.error.message || '音色试听生成失败。'), result.error.code || 'VoicePreviewFailed');
+      }
+      const remoteUrl = result.content?.audios?.find(a => typeof a?.url === 'string')?.url;
+      assert(remoteUrl && isAllowedRemoteProtocol(remoteUrl, apiBase), '方舟未返回有效的试听音频地址。', 502);
+      const base = voicePreviewBaseName(uri);
+      const tempPath = join(dataDir, 'voice-previews', `${base}.download`);
+      try {
+        await downloadRemoteFile(remoteUrl, tempPath, 20 * MB, '音色试听样本');
+        const head = (await readFile(tempPath)).subarray(0, 32);
+        const actualMime = detectedAudio(head);
+        const ext = actualMime === 'audio/wav' ? 'wav' : 'mp3';
+        const filename = `${base}.${ext}`;
+        const finalPath = join(dataDir, 'voice-previews', filename);
+        await rename(tempPath, finalPath);
+        return { uri, url: `/media/voice-previews/${filename}`, cached: false };
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        throw error;
+      }
+    })();
+    previewingVoices.set(uri, task);
+    try { return await task; }
+    finally { previewingVoices.delete(uri); }
+  }
   async function ark(path, method = 'GET', payload, timeout = 60000, signal) {
     assert(key(), '请先在设置中填写 ARK API Key。');
     const signals = [abort.signal, AbortSignal.timeout(timeout)];
@@ -2406,14 +2469,27 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         const existingAssetIdx = db.uploads.findIndex(item => item.id === assetId);
         if (existingAssetIdx >= 0) db.uploads[existingAssetIdx] = asset;
         else db.uploads.push(asset);
+        // 保存原始人声样本作为本地免费试听缓存，零 API 费用即时播放
+        try {
+          const previewPath = join(dataDir, 'voice-previews', `${voicePreviewBaseName(uri)}.${ext}`);
+          const tempPreview = `${previewPath}.part`;
+          await writeFile(tempPreview, bytes, { mode: 0o600 });
+          await rename(tempPreview, previewPath);
+        } catch { /* 试听缓存写入失败不影响注册主流程 */ }
         await changed();
         return json(res, 201, { voice, asset });
+      }
+      if (path === '/api/voices/preview' && req.method === 'POST') {
+        const input = await jsonBody(req);
+        const uri = typeof input.uri === 'string' ? input.uri.trim() : '';
+        return json(res, 200, await getOrCreateVoicePreview(uri));
       }
       const voiceDeleteRoute = path.match(/^\/api\/voices\/([a-zA-Z0-9._-]+)$/);
       if (voiceDeleteRoute && req.method === 'DELETE') {
         const voiceId = voiceDeleteRoute[1];
         const index = db.voices.findIndex(v => v.id === voiceId);
         assert(index >= 0, '未找到该注册音色。', 404);
+        const removedUri = db.voices[index]?.uri;
         if (key()) {
           try {
             await ark(`/files/${encodeURIComponent(voiceId)}`, 'DELETE', undefined, 30000);
@@ -2423,6 +2499,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         }
         db.voices.splice(index, 1);
         await changed();
+        if (removedUri) {
+          const base = voicePreviewBaseName(removedUri);
+          await Promise.allSettled(['mp3', 'wav'].map(e => unlink(join(dataDir, 'voice-previews', `${base}.${e}`)).catch(() => {})));
+        }
         return json(res, 200, { ok: true, id: voiceId });
       }
       if (path === '/api/uploads' && req.method === 'POST') {
@@ -2662,6 +2742,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         if (image) return await serveFile(req, res, join(dataDir, 'images', image.result.filename), url.searchParams.has('download'));
         const video = allRuns().find(r => r.kind !== 'image' && r.kind !== 'audio' && r.result?.localUrl === path);
         if (video) return await serveFile(req, res, join(dataDir, 'videos', `${video.id}.mp4`), url.searchParams.has('download'));
+        if (path.startsWith('/media/voice-previews/')) {
+          const match = path.match(/^\/media\/voice-previews\/(voice-[a-f0-9]{24}\.(?:mp3|wav))$/);
+          if (match) return await serveFile(req, res, join(dataDir, 'voice-previews', match[1]));
+        }
         if (path.startsWith('/media/audios/')) {
           const requestedName = path.slice('/media/audios/'.length);
           const matchedAudioFile = allRuns()

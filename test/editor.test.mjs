@@ -319,3 +319,66 @@ test('从创作工作台历史视频一键零拷贝导入剪辑项目，删除�
     await f.close();
   }
 });
+
+test('音色试听：预置音色按需生成并永久本地缓存（并发去重 + 重启复用），注册克隆音色直接零费用试听原声', async () => {
+  const sampleWav = wav(2.5, 16000);
+  const f = await fixture({ audio: sampleWav, audioDelay: 30 });
+  try {
+    // 1. 非法 URI 拦截
+    const invalid = await request(f.base, '/api/voices/preview', { uri: 'http://evil.com/a.mp3' });
+    assert.equal(invalid.status, 400);
+
+    // 2. 预置音色并发请求去重：两次并发只触发 1 次上游生成
+    const uri = 'speaker://zh_female_vv_uranus_bigtts';
+    const [p1, p2] = await Promise.all([
+      request(f.base, '/api/voices/preview', { uri }),
+      request(f.base, '/api/voices/preview', { uri }),
+    ]);
+    assert.equal(p1.status, 200);
+    assert.equal(p2.status, 200);
+    assert.equal(p1.data.url, p2.data.url);
+    assert.equal(f.calls.filter(c => c.path === '/api/v3/contents/generations').length, 1);
+
+    // 校验音频可播放并支持 Range
+    const audioRes = await fetch(`${f.base}${p1.data.url}`, { headers: { Range: 'bytes=0-63' } });
+    assert.equal(audioRes.status, 206);
+    assert.equal((await audioRes.arrayBuffer()).byteLength, 64);
+
+    // 3. 二次调用与服务重启后均直接命中本地永久缓存（零重复上游调用）
+    await f.restart();
+    const p3 = await request(f.base, '/api/voices/preview', { uri });
+    assert.equal(p3.status, 200);
+    assert.equal(p3.data.cached, true);
+    assert.equal(p3.data.url, p1.data.url);
+    assert.equal(f.calls.filter(c => c.path === '/api/v3/contents/generations').length, 1);
+
+    // 4. 注册自有克隆音色后，直接零 API 费用播放上传的原始人声样本
+    const regRes = await fetch(`${f.base}/api/voices/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-File-Name': encodeURIComponent('my_voice.wav'),
+        'X-Voice-Description': encodeURIComponent('测试克隆音色'),
+        'X-Audio-Duration': '2.5',
+      },
+      body: sampleWav,
+    });
+    assert.equal(regRes.status, 201);
+    const registered = await regRes.json();
+    const customPreview = await request(f.base, '/api/voices/preview', { uri: registered.voice.uri });
+    assert.equal(customPreview.status, 200);
+    assert.equal(customPreview.data.cached, true);
+    assert.equal(f.calls.filter(c => c.path === '/api/v3/contents/generations').length, 1);
+    const customBytes = Buffer.from(await (await fetch(`${f.base}${customPreview.data.url}`)).arrayBuffer());
+    assert.equal(customBytes.length, sampleWav.length);
+
+    // 5. 删除注册音色时一并清理试听缓存文件
+    const delVoice = await request(f.base, `/api/voices/${registered.voice.id}`, undefined, 'DELETE');
+    assert.equal(delVoice.status, 200);
+    const afterDel = await fetch(`${f.base}${customPreview.data.url}`);
+    assert.equal(afterDel.status, 404);
+  } finally {
+    await f.close();
+  }
+});
+
