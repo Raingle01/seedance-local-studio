@@ -1,9 +1,26 @@
 import { DEFAULT_MODEL, ALL_MODELS, IMAGE_SIZES, DUBBING_LANGUAGES } from '../../public/models.js';
 import { detectImageMime, makeImageFileName, transcodeImageToPng } from '@/lib/clipboard';
-import type { Asset, AudioParameters, AudioTaskType, DialogueEnhancement, Draft, ImageParameters, Model, OmniTaskType, Parameters } from '@/types';
+import type { Asset, AudioParameters, AudioTaskType, DialogueEnhancement, Draft, ImageParameters, Model, Model3dMaterial, Model3dMeshMode, Model3dParameters, Model3dSubdivisionLevel, OmniTaskType, Parameters } from '@/types';
 
 export const defaults: Parameters = { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 5, generate_audio: true, watermark: false };
 export const imageDefaults: ImageParameters = { ratio: 'auto', resolution: '2K', output_format: 'png', background: 'auto', watermark: false };
+export const model3dDefaults: Model3dParameters = {
+  fileformat: 'glb',
+  subdivisionlevel: 'medium',
+  material: 'PBR',
+  mesh_mode: 'Quad',
+  quality_override: null,
+  addons: '',
+  hd_texture: false,
+  use_original_alpha: false,
+  TAPose: false,
+  seed: null,
+  bbox_condition: '',
+  resolution: '1536',
+  face: 2000000,
+  request_type: 3,
+  multi_images_bit: '',
+};
 export const audioDefaults: AudioParameters = {
   taskType: 'generate',
   output_format: 'wav',
@@ -28,7 +45,7 @@ export const isAudioAsset = (asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voice
 export const isImageAsset = (asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voiceUri'>>) => !isVideoAsset(asset) && !isAudioAsset(asset) && !isVoiceAsset(asset);
 
 export const assetLimit = (model: Model, mode: Parameters['mode']) => {
-  if (model.kind === 'image') return model.maxReferences;
+  if (model.kind === 'image' || model.kind === '3d') return model.maxReferences;
   if (model.kind === 'audio') return 0;
   return mode === 'frames' || !model.maxReferences ? model.frameImages : model.maxReferences;
 };
@@ -79,6 +96,16 @@ export function assetFitsModel(asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voi
     return true;
   }
   if (model.kind === 'audio') return false;
+  if (model.kind === '3d') {
+    if (asset.mime && model.imageFormats.length && !model.imageFormats.includes(asset.mime)) return false;
+    const maxBytes = (model.maxImageSizeMB || 30) * 1024 * 1024;
+    if (typeof asset.size === 'number' && (model.provider === 'seed3d' ? asset.size >= maxBytes : asset.size > maxBytes)) return false;
+    const w = asset.width, h = asset.height;
+    if (!w || !h) return true;
+    return model.imageDimensionRule === 'seed3d'
+      ? Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= 0.4 && w / h <= 2.5
+      : w * h < 4096 * 4096;
+  }
   const w = asset.width, h = asset.height;
   if (!w || !h) return true;
   return model.kind === 'image' ? Math.min(w, h) > 14 && w * h <= 36000000 && w / h >= 1 / 16 && w / h <= 16 : Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= .4 && w / h <= 2.5;
@@ -98,6 +125,7 @@ export function readDraft(id: string | null, model = storage.get('selected-model
     parameters: { ...defaults, ...saved.parameters },
     imageParameters: { ...imageDefaults, ...saved.imageParameters },
     audioParameters: { ...audioDefaults, ...saved.audioParameters, glossaries: Array.isArray(saved.audioParameters?.glossaries) ? saved.audioParameters.glossaries : [] },
+    model3dParameters: { ...model3dDefaults, ...saved.model3dParameters },
   };
 }
 const VALID_SAMPLE_RATES = new Set([8000, 16000, 24000, 32000, 44100, 48000]);
@@ -106,6 +134,38 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   const spec = models.find(m => m.id === draft.model) || models[0];
   const p = { ...defaults, ...draft.parameters };
   const imageParameters = { ...imageDefaults, ...draft.imageParameters };
+  const model3dParameters: Model3dParameters = { ...model3dDefaults, ...draft.model3dParameters };
+  if (!['low', 'medium', 'high'].includes(model3dParameters.subdivisionlevel)) model3dParameters.subdivisionlevel = 'medium';
+  if (!['PBR', 'Shaded', 'All', 'None'].includes(model3dParameters.material)) model3dParameters.material = 'PBR';
+  if (!['Quad', 'Raw'].includes(model3dParameters.mesh_mode)) model3dParameters.mesh_mode = 'Quad';
+  if (model3dParameters.addons !== '' && model3dParameters.addons !== 'HighPack') model3dParameters.addons = '';
+  if (!['1536', '1536pro'].includes(model3dParameters.resolution)) model3dParameters.resolution = '1536';
+  if (model3dParameters.request_type !== 1 && model3dParameters.request_type !== 3) model3dParameters.request_type = 3;
+  model3dParameters.face = Math.max(100000, Math.min(2000000, Math.round(Number(model3dParameters.face) || 2000000)));
+  if (model3dParameters.quality_override !== null) {
+    const minQ = model3dParameters.mesh_mode === 'Raw' ? 500 : 1000;
+    const maxQ = model3dParameters.mesh_mode === 'Raw' ? 1000000 : 200000;
+    const num = Math.round(Number(model3dParameters.quality_override));
+    model3dParameters.quality_override = Number.isFinite(num) && num >= minQ && num <= maxQ ? num : null;
+  }
+  if (model3dParameters.seed !== null) {
+    const s = Math.round(Number(model3dParameters.seed));
+    model3dParameters.seed = Number.isFinite(s) && s >= 0 && s <= 65535 ? s : null;
+  }
+  if (typeof model3dParameters.bbox_condition !== 'string') model3dParameters.bbox_condition = '';
+  if (typeof model3dParameters.multi_images_bit !== 'string' || !/^[01]{4}$/.test(model3dParameters.multi_images_bit)) {
+    model3dParameters.multi_images_bit = '';
+  }
+  if (spec.kind === '3d') {
+    if (!spec.fileFormats.includes(model3dParameters.fileformat)) {
+      model3dParameters.fileformat = (spec.defaultFileFormat || 'glb') as Model3dParameters['fileformat'];
+    }
+    const imgCount = draft.assets.filter(isImageAsset).length;
+    if (model3dParameters.multi_images_bit) {
+      const ones = [...model3dParameters.multi_images_bit].filter(c => c === '1').length;
+      if (ones !== imgCount) model3dParameters.multi_images_bit = '';
+    }
+  }
   const audioParameters: AudioParameters = {
     ...audioDefaults,
     ...draft.audioParameters,
@@ -141,7 +201,7 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   if (!Object.hasOwn(IMAGE_SIZES, imageParameters.resolution)) imageParameters.resolution = '2K';
   if (imageParameters.ratio !== 'auto' && !Object.hasOwn(IMAGE_SIZES['2K'], imageParameters.ratio)) imageParameters.ratio = 'auto';
   if (imageParameters.background === 'transparent') imageParameters.output_format = 'png';
-  if (spec.kind === 'image' || spec.kind === 'audio') return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters };
+  if (spec.kind === 'image' || spec.kind === 'audio' || spec.kind === '3d') return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters, model3dParameters };
   if (!spec.maxReferences && draft.assets.some(isImageAsset)) p.mode = 'frames';
   if (hasVideos && p.mode === 'frames') p.mode = 'reference';
   if (spec.omniType && p.mode === 'reference' && hasVideos) {
@@ -155,7 +215,7 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   if (p.omniTaskType === 'edit') p.duration = -1;
   if (!spec.autoDuration && p.mode !== 'frames' && p.ratio === 'adaptive') p.ratio = '16:9';
   if (!spec.audio) p.generate_audio = false;
-  return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters };
+  return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters, model3dParameters };
 }
 export async function api<T>(path: string, options: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {}): Promise<T> {
   const isFile = options.body instanceof Blob;
@@ -190,15 +250,28 @@ export async function validateImage(file: File, model: Model, options: { pasted?
     throw new Error('请选择 JPG、PNG、WEBP 或 GIF 图片。');
   }
   if (model.kind === 'audio') throw new Error('音频生成不支持参考图片。');
-  if (prepared.size >= 30 * 1024 * 1024) throw new Error(`${prepared.name} 超过单张 30MB 的限制。`);
+  if (model.kind === '3d') {
+    if (model.imageFormats.length && !model.imageFormats.includes(prepared.type)) {
+      throw new Error(`${model.name} 仅支持 ${model.imageFormats.map(m => m.split('/')[1].toUpperCase()).join(' / ')} 格式图片。`);
+    }
+    const maxMB = model.maxImageSizeMB || 30;
+    const maxBytes = maxMB * 1024 * 1024;
+    if (model.provider === 'seed3d' ? prepared.size >= maxBytes : prepared.size > maxBytes) {
+      throw new Error(`${prepared.name} 超过 ${model.name} 单张 ${maxMB}MB 的限制。`);
+    }
+  } else if (prepared.size >= 30 * 1024 * 1024) {
+    throw new Error(`${prepared.name} 超过单张 30MB 的限制。`);
+  }
   const url = URL.createObjectURL(prepared);
   try {
     const image = new Image(); image.src = url; await image.decode();
     const w = image.naturalWidth, h = image.naturalHeight;
-    if (!assetFitsModel({ width: w, height: h, size: prepared.size }, model)) {
+    if (!assetFitsModel({ width: w, height: h, size: prepared.size, mime: prepared.type }, model)) {
       throw new Error(model.kind === 'image'
         ? `${prepared.name}（${w}×${h}px）的宽高需大于 14px、总像素不超过 3600 万、宽高比 1:16–16:1。`
-        : `${prepared.name}（${w}×${h}px）的尺寸需为 300–6000px，宽高比 0.4–2.5。`);
+        : model.kind === '3d' && model.imageDimensionRule === '4096sq'
+          ? `${prepared.name}（${w}×${h}px）的总像素需小于 4096 × 4096。`
+          : `${prepared.name}（${w}×${h}px）的尺寸需为 300–6000px，宽高比 0.4–2.5。`);
     }
   } finally { URL.revokeObjectURL(url); }
   return prepared;
@@ -281,8 +354,8 @@ export async function validateAudioFile(file: File, model: Model, existingAudios
 }
 
 // 校验本地参考视频的格式、体积和时长，并读取基础视频元数据供上传至对象存储时记录。
-export async function validateVideo(file: File, model: Model, existingVideos: Asset[] = [], omniTaskType?: OmniTaskType, audioTaskType: AudioTaskType = 'generate'): Promise<{ file: File; mime: 'video/mp4' | 'video/quicktime'; duration?: number; width?: number; height?: number }> {
-  if (model.kind === 'image' || (model.kind === 'video' && !(model.maxVideoReferences > 0)) || (model.kind === 'audio' && audioTaskType === 'separate')) {
+export const validateVideo = async (file: File, model: Model, existingVideos: Asset[] = [], omniTaskType?: OmniTaskType, audioTaskType: AudioTaskType = 'generate'): Promise<{ file: File; mime: 'video/mp4' | 'video/quicktime'; duration?: number; width?: number; height?: number }> => {
+  if (model.kind === 'image' || model.kind === '3d' || (model.kind === 'video' && !(model.maxVideoReferences > 0)) || (model.kind === 'audio' && audioTaskType === 'separate')) {
     throw new Error(`${model.name} 当前模式不支持视频素材。`);
   }
   const lower = file.name.toLowerCase();
@@ -334,4 +407,37 @@ export const dialogueEnhancementLabel = (level?: DialogueEnhancement) => ({ off:
 export const omniTaskLabel = (type?: OmniTaskType) => ({ reference: '参考生视频', edit: '视频编辑', extend: '视频延长', auto: '自动识别' }[type || 'reference']);
 export const durationLabel = (value: number) => value === -1 ? '自动时长' : `${value} 秒`;
 export const ratioLabel = (value: string) => value === 'adaptive' ? '自动比例' : value;
+export const formatFileSize = (bytes?: number) => {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+};
+export const formatFaceCount = (faces?: number) => {
+  if (typeof faces !== 'number' || !Number.isFinite(faces) || faces <= 0) return '';
+  if (faces >= 10000) return `${Number((faces / 10000).toFixed(1))} 万面`;
+  return `${faces.toLocaleString()} 面`;
+};
+export const model3dSubdivisionLabel = (level?: Model3dSubdivisionLevel, provider: 'seed3d' | 'hyper3d' | 'hitem3d' = 'seed3d', meshMode: Model3dMeshMode = 'Quad') => {
+  const key = level || 'medium';
+  if (provider === 'hyper3d') {
+    if (meshMode === 'Raw') return { low: '低模 (20K)', medium: '中模 (150K)', high: '高模 (500K)' }[key];
+    return { low: '低模 (8K)', medium: '中模 (18K)', high: '高模 (50K)' }[key];
+  }
+  return { low: '低模 (10万面)', medium: '中模 (50万面)', high: '高模 (100万面)' }[key];
+};
+export const model3dMaterialLabel = (material?: Model3dMaterial) => ({
+  PBR: 'PBR 材质',
+  Shaded: '风格化 Shaded',
+  All: 'PBR + Shaded',
+  None: '白模 (无纹理)',
+}[material || 'PBR']);
+export const HITEM3D_VIEW_NAMES = ['前视图', '后视图', '左视图', '右视图'] as const;
+export function hitem3dViewLabels(multiImagesBit: string | undefined, count: number): string[] {
+  if (multiImagesBit && /^[01]{4}$/.test(multiImagesBit)) {
+    const active = HITEM3D_VIEW_NAMES.filter((_, idx) => multiImagesBit[idx] === '1');
+    if (active.length === count) return active;
+  }
+  return Array.from({ length: count }, (_, idx) => `参考图 ${idx + 1}`);
+}
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : '操作未完成，请重试。';

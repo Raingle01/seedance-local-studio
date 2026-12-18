@@ -1322,7 +1322,7 @@ export async function createEditorService({
       sourcePath = join(dataDir, 'audios', filename);
       name = `${(run.prompt || '配音视频').slice(0, 24)}.${extname(filename).slice(1) || 'mp4'}`;
     } else {
-      assert(run.kind !== 'image', '图片不能作为视频轨道导入，请选择视频作品。', 400);
+      assert(run.kind !== 'image' && run.kind !== '3d', '图片或 3D 资产不能作为视频轨道导入，请选择视频作品。', 400);
       if (!run.result.localUrl) {
         await cacheVideo(run);
       }

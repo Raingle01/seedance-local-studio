@@ -4,6 +4,43 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { createApp } from '../server/app.mjs';
+import { createZipBuffer } from '../server/zip.mjs';
+import { MODEL_3D_MODELS } from '../public/models.js';
+
+const MODEL_3D_IDS = new Set(MODEL_3D_MODELS.map(m => m.id));
+
+// 构造合法的最小二进制 GLB（包含 1 个三角形网格），可用于测试解析与真实 Three.js 渲染。
+export function minimalGlb() {
+  const vertices = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const binRaw = Buffer.from(vertices.buffer);
+  const binPad = (4 - (binRaw.length % 4)) % 4;
+  const binChunkData = Buffer.concat([binRaw, Buffer.alloc(binPad)]);
+  const jsonObj = {
+    asset: { version: '2.0', generator: 'seedance-test' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    buffers: [{ byteLength: binRaw.length }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: binRaw.length, target: 34962 }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }],
+  };
+  const jsonRaw = Buffer.from(JSON.stringify(jsonObj), 'utf8');
+  const jsonPad = (4 - (jsonRaw.length % 4)) % 4;
+  const jsonChunkData = Buffer.concat([jsonRaw, Buffer.alloc(jsonPad, 0x20)]);
+  const totalLength = 12 + 8 + jsonChunkData.length + 8 + binChunkData.length;
+  const header = Buffer.alloc(12);
+  header.write('glTF', 0, 'ascii');
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLength, 8);
+  const jsonHeader = Buffer.alloc(8);
+  jsonHeader.writeUInt32LE(jsonChunkData.length, 0);
+  jsonHeader.writeUInt32LE(0x4e4f534a, 4); // JSON
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(binChunkData.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4); // BIN
+  return Buffer.concat([header, jsonHeader, jsonChunkData, binHeader, binChunkData]);
+}
 
 export async function listen(server, port = 0) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
@@ -57,21 +94,27 @@ export function wav(durationSec = 3, sampleRate = 8000) {
 export function mp3(extraBytes = 512) {
   return Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00', 'binary'), Buffer.alloc(extraBytes, 0x55)]);
 }
-export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), audio = wav(1), imageDelay = 40, audioDelay = 40, videoPostDelay = 0, imageTimeout = 300000, audioTimeout = 900000, veBin = '' } = {}) {
+export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), audio = wav(1), model3dGlb = minimalGlb(), model3dArchive = true, imageDelay = 40, audioDelay = 40, videoPostDelay = 0, imageTimeout = 300000, audioTimeout = 900000, veBin = '' } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'seedance-test-'));
   const calls = [];
   const deleteCalls = [];
   const fileCalls = [];
   const tasks = new Map();
   const files = new Map();
+  const model3dZip = createZipBuffer([
+    { name: 'model/asset.glb', data: model3dGlb },
+    { name: 'model/preview.png', data: png(64, 64) },
+  ]);
   let mediaDownloads = 0;
   let imageDownloads = 0;
   let audioDownloads = 0;
+  let model3dDownloads = 0;
   let imageAborts = 0;
   let audioAborts = 0;
   let videoPostAborts = 0;
   let brokenImageDownload = false;
   let brokenAudioDownload = false;
+  let brokenModel3dDownload = false;
   let expiredVideoUrl = false;
   let rejectDelete = false;
   let imagePolls = 0;
@@ -102,6 +145,18 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     if (req.url === '/fixture.srt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(sampleSrt); return; }
     if (req.url === '/fixture-source.srt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(sampleSourceSrt); return; }
     if (req.url === '/fixture.jsonl') { res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' }); res.end(sampleJsonl); return; }
+    if (req.url === '/fixture-3d.zip') {
+      model3dDownloads++;
+      res.writeHead(brokenModel3dDownload ? 503 : 200, { 'Content-Type': 'application/zip', 'Content-Length': brokenModel3dDownload ? 23 : model3dZip.length });
+      res.end(brokenModel3dDownload ? 'temporarily unavailable' : model3dZip);
+      return;
+    }
+    if (req.url === '/fixture-3d.glb') {
+      model3dDownloads++;
+      res.writeHead(brokenModel3dDownload ? 503 : 200, { 'Content-Type': 'model/gltf-binary', 'Content-Length': brokenModel3dDownload ? 23 : model3dGlb.length });
+      res.end(brokenModel3dDownload ? 'temporarily unavailable' : model3dGlb);
+      return;
+    }
     if (req.url === '/api/v3/files' && req.method === 'POST') {
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks).toString('utf8');
@@ -239,6 +294,26 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     task.count++;
     if (task.prompt.includes('[transient]') && task.count === 2) { res.writeHead(429); res.end(JSON.stringify({ error: { code: 'RateLimit', message: '查询限流，请重试' } })); return; }
     const status = currentTaskStatus(task);
+    const is3d = MODEL_3D_IDS.has(task.body.model) || (typeof task.body.model === 'string' && task.body.model.includes('3d'));
+    if (is3d) {
+      const ffMatch = /--(?:fileformat|ff)\s+(\S+)/.exec(task.prompt);
+      const slMatch = /--subdivisionlevel\s+(\S+)/.exec(task.prompt);
+      const ffMap = { '1': 'obj', '2': 'glb', '3': 'stl', '4': 'fbx', '5': 'usdz' };
+      const fileformat = ffMatch ? (ffMap[ffMatch[1]] || ffMatch[1]) : 'glb';
+      res.end(JSON.stringify({
+        id,
+        model: task.body.model,
+        status,
+        ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：3D 生成失败' } } : {}),
+        ...(status === 'succeeded' ? {
+          content: { file_url: `${url}/${model3dArchive ? 'fixture-3d.zip' : 'fixture-3d.glb'}` },
+          fileformat,
+          ...(slMatch ? { subdivisionlevel: slMatch[1] } : {}),
+          usage: { completion_tokens: 30000, total_tokens: 30000 },
+        } : {}),
+      }));
+      return;
+    }
     res.end(JSON.stringify({ id, status, ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：内容生成失败' } } : {}), ...(status === 'succeeded' ? { content: { video_url: `${url}/fixture.mp4` }, duration: task.body.duration === -1 ? 7 : task.body.duration, ratio: task.body.ratio === 'adaptive' ? '1:1' : task.body.ratio, resolution: task.body.resolution, usage: { total_tokens: 12345 } } : {}) }));
   });
   url = await listen(upstream);
@@ -250,12 +325,14 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     get mediaDownloads() { return mediaDownloads; },
     get imageDownloads() { return imageDownloads; },
     get audioDownloads() { return audioDownloads; },
+    get model3dDownloads() { return model3dDownloads; },
     get imageAborts() { return imageAborts; },
     get audioAborts() { return audioAborts; },
     get videoPostAborts() { return videoPostAborts; },
     get imagePolls() { return imagePolls; },
     failImageDownload(value) { brokenImageDownload = value; },
     failAudioDownload(value) { brokenAudioDownload = value; },
+    failModel3dDownload(value) { brokenModel3dDownload = value; },
     expireVideoUrl(value) { expiredVideoUrl = value; },
     rejectDelete(value) { rejectDelete = value; },
     hold(value) { hold = value; },

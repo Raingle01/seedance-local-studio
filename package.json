@@ -16,7 +16,7 @@
     "predev": "npm run build",
     "dev": "node scripts/dev.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "npm run typecheck && node --check server/app.mjs && node --check server/editor.mjs && node --check server/index.mjs && node --check server/tos.mjs && node --check server/cos.mjs && node --check server/oss.mjs && node --check public/models.js && node --check scripts/build.mjs && node --check scripts/dev.mjs"
+    "check": "npm run typecheck && node --check server/app.mjs && node --check server/editor.mjs && node --check server/index.mjs && node --check server/tos.mjs && node --check server/cos.mjs && node --check server/oss.mjs && node --check server/zip.mjs && node --check public/models.js && node --check scripts/build.mjs && node --check scripts/dev.mjs"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "latest",
@@ -38,13 +38,15 @@
     "react": "latest",
     "react-dom": "latest",
     "sonner": "latest",
-    "tailwind-merge": "latest"
+    "tailwind-merge": "latest",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@tailwindcss/cli": "latest",
     "@types/node": "latest",
     "@types/react": "latest",
     "@types/react-dom": "latest",
+    "@types/three": "^0.187.0",
     "esbuild": "latest",
     "tailwindcss": "latest",
     "tw-animate-css": "latest",

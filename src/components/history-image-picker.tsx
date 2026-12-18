@@ -158,7 +158,7 @@ export function HistoryImagePicker({ open, onOpenChange, studio, onUploadLocal }
     requestAnimationFrame(() => onUploadLocal());
   }
 
-  const modeBadgeLabel = imageMode ? '生图参考图' : audioMode ? '音频参考图' : framesMode ? (model.frameImages === 1 ? '视频首帧' : '视频首尾帧') : '视频参考图';
+  const modeBadgeLabel = imageMode ? '生图参考图' : audioMode ? '音频参考图' : model.kind === '3d' ? '3D 参考图' : framesMode ? (model.frameImages === 1 ? '视频首帧' : '视频首尾帧') : '视频参考图';
 
   return <>
     <Dialog open={open} onOpenChange={value => { if (!submitting) onOpenChange(value); }}>

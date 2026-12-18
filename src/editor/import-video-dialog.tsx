@@ -46,7 +46,7 @@ export function ImportVideoDialog({ open, onOpenChange, conversations, onImport 
             createdAt: run.updatedAt || run.createdAt,
             tag: '翻配视频',
           });
-        } else if (run.kind !== 'image') {
+        } else if (run.kind !== 'image' && run.kind !== '3d') {
           const url = run.result.localUrl || run.result.remoteUrl;
           if (!url) continue;
           list.push({

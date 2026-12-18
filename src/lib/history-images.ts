@@ -1,4 +1,4 @@
-import type { Asset, Conversation, ImageRun, Model } from '@/types';
+import type { Asset, Conversation, ImageRun, Model, Model3dModel } from '@/types';
 
 export type HistoryImageSource = 'generated' | 'uploaded';
 export type HistoryImageScope = 'current' | 'global';
@@ -194,14 +194,33 @@ export function filterHistoryImages(
 }
 
 /**
- * 校验单张历史图片是否满足目标模型（视频或图片模型）的体积、分辨率与宽高比要求。
+ * 校验单张历史图片是否满足目标模型（视频、图片或 3D 模型）的格式、体积、分辨率与宽高比要求。
  */
 export function getHistoryImageCompatibility(
-  item: Pick<HistoryImageItem, 'width' | 'height' | 'size'>,
-  model: Pick<Model, 'kind'>,
+  item: Pick<HistoryImageItem, 'width' | 'height' | 'size' | 'mime'>,
+  model: Pick<Model, 'kind'> & Partial<Pick<Model3dModel, 'provider' | 'maxImageSizeMB' | 'imageFormats' | 'imageDimensionRule' | 'name'>>,
 ): { compatible: boolean; reason?: string } {
   if (model.kind === 'audio') {
     return { compatible: false, reason: '音频生成不支持参考图片' };
+  }
+  if (model.kind === '3d') {
+    if (item.mime && Array.isArray(model.imageFormats) && model.imageFormats.length && !model.imageFormats.includes(item.mime)) {
+      return { compatible: false, reason: `${model.name || '当前 3D 模型'}仅支持 ${model.imageFormats.map(m => m.split('/')[1].toUpperCase()).join(' / ')} 格式` };
+    }
+    const maxMB = model.maxImageSizeMB || 30;
+    const maxBytes = maxMB * 1024 * 1024;
+    if (typeof item.size === 'number' && (model.provider === 'seed3d' ? item.size >= maxBytes : item.size > maxBytes)) {
+      return { compatible: false, reason: `超过单张 ${maxMB}MB 的参考图体积限制` };
+    }
+    const w = item.width;
+    const h = item.height;
+    if (!w || !h) return { compatible: true };
+    if (model.imageDimensionRule === '4096sq') {
+      const ok = w * h < 4096 * 4096;
+      return ok ? { compatible: true } : { compatible: false, reason: `尺寸 ${w}×${h} 总像素超过 4096×4096 上限` };
+    }
+    const ok = Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= 0.4 && w / h <= 2.5;
+    return ok ? { compatible: true } : { compatible: false, reason: `尺寸 ${w}×${h} 不符合 Seed3D 要求（需 300–6000px，宽高比 0.4–2.5）` };
   }
   if (typeof item.size === 'number' && item.size >= MAX_IMAGE_BYTES) {
     return { compatible: false, reason: '超过单张 30MB 的参考图体积限制' };

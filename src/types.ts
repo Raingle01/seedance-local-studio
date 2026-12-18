@@ -1,10 +1,11 @@
-import { MODELS, IMAGE_MODELS, AUDIO_MODELS } from '../public/models.js';
+import { MODELS, IMAGE_MODELS, AUDIO_MODELS, MODEL_3D_MODELS } from '../public/models.js';
 
 export type VideoModel = (typeof MODELS)[number] & { profileId?: string };
 export type ImageModel = (typeof IMAGE_MODELS)[number] & { profileId?: string };
 export type AudioModel = (typeof AUDIO_MODELS)[number] & { profileId?: string };
-export type Model = VideoModel | ImageModel | AudioModel;
-export type CreationKind = 'image' | 'video' | 'audio';
+export type Model3dModel = (typeof MODEL_3D_MODELS)[number] & { profileId?: string };
+export type Model = VideoModel | ImageModel | AudioModel | Model3dModel;
+export type CreationKind = 'image' | 'video' | 'audio' | '3d';
 export type StorageProvider = 'tos' | 'cos' | 'oss';
 export type AssetTosMeta = { bucket: string; region: string; endpoint: string; key: string; publicBaseUrl?: string };
 export type Asset = {
@@ -53,7 +54,32 @@ export type AudioParameters = {
   glossaries: AudioGlossary[];
   custom_subtitle_url: string;
 };
-export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; audioParameters: AudioParameters; model: string };
+export type Model3dFileFormat = 'glb' | 'obj' | 'usd' | 'usdz' | 'stl' | 'fbx';
+export type Model3dSubdivisionLevel = 'low' | 'medium' | 'high';
+export type Model3dMaterial = 'PBR' | 'Shaded' | 'All' | 'None';
+export type Model3dMeshMode = 'Quad' | 'Raw';
+export type Hitem3dResolution = '1536' | '1536pro';
+export type Hitem3dRequestType = 1 | 3;
+export type Model3dParameters = {
+  fileformat: Model3dFileFormat;
+  subdivisionlevel: Model3dSubdivisionLevel;
+  // Hyper3D-Gen2（影眸）专属参数
+  material: Model3dMaterial;
+  mesh_mode: Model3dMeshMode;
+  quality_override: number | null;
+  addons: '' | 'HighPack';
+  hd_texture: boolean;
+  use_original_alpha: boolean;
+  TAPose: boolean;
+  seed: number | null;
+  bbox_condition: string;
+  // Hitem3D-2.0（数美）专属参数
+  resolution: Hitem3dResolution;
+  face: number;
+  request_type: Hitem3dRequestType;
+  multi_images_bit: string;
+};
+export type Draft = { prompt: string; assets: Asset[]; parameters: Parameters; imageParameters: ImageParameters; audioParameters: AudioParameters; model3dParameters: Model3dParameters; model: string };
 export type CancelMode = 'remote' | 'local' | 'before_submit' | 'local_submit';
 type RunBase<P> = {
   id: string; requestId: string; taskId?: string; prompt: string; assets: Asset[]; parameters: P;
@@ -95,7 +121,29 @@ export type AudioRunResult = {
   cacheError?: string;
 };
 export type AudioRun = RunBase<AudioParameters> & { kind: 'audio'; result?: AudioRunResult };
-export type Run = VideoRun | ImageRun | AudioRun;
+export type Model3dExtractedFile = {
+  path: string;
+  url: string;
+  size: number;
+};
+export type Model3dRunResult = {
+  remoteUrl: string;
+  localUrl?: string;
+  filename?: string;
+  archive?: boolean;
+  fileSize?: number;
+  previewUrl?: string;
+  previewFormat?: string;
+  previewFile?: string;
+  files?: Model3dExtractedFile[];
+  fileformat?: string;
+  subdivisionlevel?: string;
+  usage?: { total_tokens?: number; completion_tokens?: number };
+  cacheStatus: string;
+  cacheError?: string;
+};
+export type Model3dRun = RunBase<Model3dParameters> & { kind: '3d'; result?: Model3dRunResult };
+export type Run = VideoRun | ImageRun | AudioRun | Model3dRun;
 export type RegisteredVoice = {
   id: string;
   uri: string;

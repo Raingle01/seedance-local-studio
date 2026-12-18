@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, DEFAULT_AUDIO_MODEL, ALL_MODELS, MODELS } from '../../public/models.js';
+import { DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, DEFAULT_AUDIO_MODEL, DEFAULT_3D_MODEL, ALL_MODELS, MODELS } from '../../public/models.js';
 import { api, assetFitsModel, assetLimit, audioAssetLimit, draftKey, errorMessage, imageDefaults, isAudioAsset, isImageAsset, isVideoAsset, isVoiceAsset, normalizeDraft, readDraft, storage, validateAudioFile, validateImage, validateVideo, videoAssetLimit } from '@/lib/studio';
 import type { HistoryImageItem } from '@/lib/history-images';
-import type { Asset, AudioModel, AudioRun, AudioTaskType, Config, CreationKind, Draft, ImageRun, Model, RegisteredVoice, Run, Snapshot, VideoModel, VideoRun } from '@/types';
+import type { Asset, AudioModel, AudioRun, AudioTaskType, Config, CreationKind, Draft, ImageRun, Model, Model3dModel, RegisteredVoice, Run, Snapshot, VideoModel, VideoRun } from '@/types';
 
 const initialSnapshot: Snapshot = { conversations: [], folders: [], voices: [], config: { hasApiKey: false, keySource: null, model: DEFAULT_MODEL, modelProfile: DEFAULT_MODEL, models: ALL_MODELS } };
 
@@ -105,7 +105,12 @@ export function useStudio() {
       const totalDuration = videos.reduce((sum, item) => sum + (item.duration || 0), 0);
       if (totalDuration > (spec.maxTotalVideoDuration || 30) + 0.2) return `${spec.name} 参考视频总时长不能超过 ${spec.maxTotalVideoDuration || 30} 秒，请先移除部分视频。`;
     }
-    if (assets.some(asset => !assetFitsModel(asset, spec))) return '部分参考素材的规格（尺寸、大小或时长）不适用于此模型，请先移除。';
+    if (assets.some(asset => !assetFitsModel(asset, spec))) {
+      if (spec.kind === '3d') {
+        return `部分参考图片的格式、大小或尺寸不符合 ${spec.name} 要求（${spec.imageFormats.map(m => m.split('/')[1].toUpperCase()).join('/')}、≤ ${spec.maxImageSizeMB}MB），请先移除。`;
+      }
+      return '部分参考素材的规格（尺寸、大小或时长）不适用于此模型，请先移除。';
+    }
     return null;
   }
   function changeModel(id: string) {
@@ -119,7 +124,7 @@ export function useStudio() {
     storage.set(`selected-${spec.kind}-model`, id);
   }
   function changeKind(kind: CreationKind) {
-    const fallbackId = kind === 'image' ? DEFAULT_IMAGE_MODEL : kind === 'audio' ? DEFAULT_AUDIO_MODEL : DEFAULT_MODEL;
+    const fallbackId = kind === 'image' ? DEFAULT_IMAGE_MODEL : kind === 'audio' ? DEFAULT_AUDIO_MODEL : kind === '3d' ? DEFAULT_3D_MODEL : DEFAULT_MODEL;
     const preferred = storage.get(`selected-${kind}-model`, fallbackId);
     const spec = snapshotRef.current.config.models.find(m => m.id === preferred && m.kind === kind) || snapshotRef.current.config.models.find(m => m.kind === kind);
     if (spec) changeModel(spec.id);
@@ -337,7 +342,7 @@ export function useStudio() {
         const models = snapshotRef.current.config.models;
         const spec = models.find(m => m.id === current.model) || MODELS[0];
         const curAudioTask = current.audioParameters.taskType;
-        if (spec.kind === 'image' || (spec.kind === 'video' && !(spec.maxVideoReferences > 0)) || (spec.kind === 'audio' && curAudioTask === 'separate')) {
+        if (spec.kind === 'image' || spec.kind === '3d' || (spec.kind === 'video' && !(spec.maxVideoReferences > 0)) || (spec.kind === 'audio' && curAudioTask === 'separate')) {
           toast.error(`${spec.name} 当前模式不支持视频素材。`);
           break;
         }
@@ -454,14 +459,31 @@ export function useStudio() {
       } else {
         if (!rawPrompt) { toast.error('请填写音频提示词，并写明具体台词内容（暂不支持纯音乐）。'); return; }
       }
+    } else if (kind === '3d' && spec?.kind === '3d') {
+      if (spec.supportsTextTo3d) {
+        if (!rawPrompt && !current.assets.length) { toast.error(`请填写英文提示词，或上传 1–${spec.maxReferences} 张参考图片。`); return; }
+        if (rawPrompt.length > (spec.maxPromptLength || 400)) { toast.error(`${spec.name} 英文提示词长度不能超过 ${spec.maxPromptLength || 400} 个字符。`); return; }
+      } else {
+        if (current.assets.length < (spec.minImages || 1)) { toast.error(`${spec.name} 仅支持图生 3D，请先添加 ${spec.maxReferences > 1 ? `1–${spec.maxReferences}` : '1'} 张参考图片。`); return; }
+      }
     } else {
       if (!rawPrompt && !current.assets.length) { toast.error('写下一点想法，或添加一张参考图。'); return; }
       if (current.parameters.mode === 'frames' && !current.assets.length) { toast.error('首尾帧模式需要至少一张首帧图片。'); return; }
     }
     const destination = activeRef.current;
     const originalDraft = JSON.stringify(current);
-    const prompt = kind === 'audio' && current.audioParameters.taskType === 'dubbing' ? '' : rawPrompt;
-    const parameters = kind === 'image' ? current.imageParameters : kind === 'audio' ? current.audioParameters : current.parameters;
+    const prompt = kind === 'audio' && current.audioParameters.taskType === 'dubbing'
+      ? ''
+      : kind === '3d' && spec?.kind === '3d' && !spec.supportsTextPrompt
+        ? ''
+        : rawPrompt;
+    const parameters = kind === 'image'
+      ? current.imageParameters
+      : kind === 'audio'
+        ? current.audioParameters
+        : kind === '3d'
+          ? current.model3dParameters
+          : current.parameters;
     const payload = { conversationId: destination, prompt, assetIds: current.assets.map(a => a.id), parameters, model: current.model };
     const signature = JSON.stringify(payload);
     if (requestIdentity.current?.signature !== signature) requestIdentity.current = { signature, id: crypto.randomUUID() };
@@ -502,9 +524,65 @@ export function useStudio() {
       ? { imageParameters: run.parameters }
       : run.kind === 'audio'
         ? { audioParameters: run.parameters }
-        : { parameters: run.parameters };
+        : run.kind === '3d'
+          ? { model3dParameters: run.parameters }
+          : { parameters: run.parameters };
     updateDraft(normalizeDraft({ ...draftRef.current, prompt: run.prompt, assets: run.assets, ...patch, model: run.model }, snapshotRef.current.config.models));
     toast.success('提示词、模型和参考素材已带回输入框。');
+  }
+  async function sendImageTo3d(run: ImageRun) {
+    const destination = activeRef.current;
+    try {
+      const asset = await api<Asset>(`/api/tasks/${run.id}/reference`, { method: 'POST' });
+      if (activeRef.current !== destination) return;
+      const models = snapshotRef.current.config.models;
+      const preferredId = storage.get('selected-3d-model', DEFAULT_3D_MODEL);
+      const preferred = models.find((m): m is Model3dModel => m.id === preferredId && m.kind === '3d');
+      const targetSpec = (preferred && assetFitsModel(asset, preferred))
+        ? preferred
+        : models.find((m): m is Model3dModel => m.kind === '3d' && assetFitsModel(asset, m));
+      if (!targetSpec) {
+        toast.error('这张图片的格式或尺寸不符合当前 3D 模型的参考图限制。');
+        return;
+      }
+      updateDraft(normalizeDraft({ ...draftRef.current, prompt: '', assets: [asset], model: targetSpec.id }, models));
+      storage.set('selected-model', targetSpec.id);
+      storage.set('selected-3d-model', targetSpec.id);
+      toast.success(`已载入 ${targetSpec.name}，选择格式与精度即可生成 3D 资产。`);
+    } catch (error) { toast.error(errorMessage(error)); }
+  }
+  async function addSnapshotToDraft(file: File) {
+    const destination = activeRef.current;
+    try {
+      const asset = await api<Asset>('/api/uploads', {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'image/png', 'X-File-Name': encodeURIComponent(file.name) },
+        body: file,
+      });
+      if (activeRef.current !== destination) return;
+      const models = snapshotRef.current.config.models;
+      let current = draftRef.current;
+      let spec = models.find(m => m.id === current.model) || MODELS[0];
+      // 若当前处于音频模式，自动切到图片生成以便继续渲染或二次创作
+      if (spec.kind === 'audio') {
+        const imgSpec = models.find(m => m.kind === 'image') || spec;
+        current = normalizeDraft({ ...current, model: imgSpec.id, assets: [] }, models);
+        spec = imgSpec;
+        storage.set('selected-model', imgSpec.id);
+      }
+      if (!assetFitsModel(asset, spec)) {
+        toast.error(`截图尺寸不符合 ${spec.name} 要求。`);
+        return;
+      }
+      const existingImages = current.assets.filter(isImageAsset);
+      const limit = assetLimit(spec, current.parameters.mode);
+      const nextAssets = existingImages.length >= limit
+        ? [...current.assets.filter(a => !isImageAsset(a)), ...existingImages.slice(0, Math.max(0, limit - 1)), asset]
+        : [...current.assets, asset];
+      updateDraft(normalizeDraft({ ...current, assets: nextAssets }, models));
+      toast.success('已将当前 3D 视角截图加入参考区。');
+      requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    } catch (error) { toast.error(errorMessage(error)); }
   }
   async function editImage(run: ImageRun) {
     const destination = activeRef.current;
@@ -527,13 +605,15 @@ export function useStudio() {
       const spec = models.find(m => m.id === current.model) || MODELS[0];
       const curAudioTask = current.audioParameters.taskType;
       if (spec.kind === 'audio') {
-        toast.error('音频生成不支持参考图片，请先切换到「图片生成」或「视频生成」。');
+        toast.error('音频生成不支持参考图片，请先切换到「图片生成」、「视频生成」或「3D 生成」。');
         return;
       }
       if (!assetFitsModel(asset, spec, curAudioTask)) {
         toast.error(spec.kind === 'image'
           ? '这张图片的尺寸不符合当前生图模型的参考图限制。'
-          : '这张图片的尺寸或比例不符合当前视频模型的参考图要求（需 300–6000px，宽高比 0.4–2.5）。');
+          : spec.kind === '3d'
+            ? `这张图片的格式、体积或尺寸不符合 ${spec.name} 的参考图要求。`
+            : '这张图片的尺寸或比例不符合当前视频模型的参考图要求（需 300–6000px，宽高比 0.4–2.5）。');
         return;
       }
       if (spec.kind === 'video' && !spec.maxReferences) {
@@ -858,7 +938,7 @@ export function useStudio() {
   }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, uploadingAudios, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, changeAudioTaskType, uploadFiles, uploadVideos, uploadAudios, addVoiceAsset, registerVoice, deleteVoice, uploadSubtitle, generate, reuse, editImage, referenceImage, addHistoryImages, referenceVideo, referenceAudio, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, uploadingAudios, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, changeAudioTaskType, uploadFiles, uploadVideos, uploadAudios, addVoiceAsset, registerVoice, deleteVoice, uploadSubtitle, generate, reuse, editImage, referenceImage, sendImageTo3d, addSnapshotToDraft, addHistoryImages, referenceVideo, referenceAudio, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

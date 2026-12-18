@@ -1,17 +1,18 @@
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, writeFile, rename, mkdir, stat, unlink } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir, stat, unlink, rm } from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { imageSize } from 'image-size';
-import { MODELS, ALL_MODELS, IMAGE_MODELS, AUDIO_MODELS, IMAGE_SIZES, DEFAULT_MODEL, DEFAULT_AUDIO_MODEL, DUBBING_LANGUAGES, getModel } from '../public/models.js';
+import { MODELS, ALL_MODELS, IMAGE_MODELS, AUDIO_MODELS, MODEL_3D_MODELS, HITEM3D_FILEFORMAT_CODES, IMAGE_SIZES, DEFAULT_MODEL, DEFAULT_AUDIO_MODEL, DUBBING_LANGUAGES, getModel } from '../public/models.js';
 import { defaultTosEndpoint, isTosConfigured, normalizeTosConfig, putFileToTos, resolveTosAccessUrlAsync, testTosConnection } from './tos.mjs';
 import { defaultCosEndpoint, isCosConfigured, normalizeCosConfig, putFileToCos, resolveCosAccessUrl, testCosConnection } from './cos.mjs';
 import { defaultOssEndpoint, isOssConfigured, normalizeOssConfig, normalizeOssRegion, putFileToOss, resolveOssAccessUrl, testOssConnection } from './oss.mjs';
 import { createEditorService } from './editor.mjs';
+import { extractZipBuffer, isGlbBuffer, isZipBuffer, pickPrimary3dModel } from './zip.mjs';
 
 export const MODEL = DEFAULT_MODEL;
 const API_BASE = 'https://ark.cn-beijing.volces.com/api/v3';
@@ -29,6 +30,11 @@ const AUDIO_TASK_TYPES = new Set(['generate', 'separate', 'dubbing']);
 const DIALOGUE_ENHANCEMENTS = new Set(['off', 'low', 'medium', 'high']);
 const DUBBING_LANGUAGE_CODES = new Set(DUBBING_LANGUAGES.map(item => item.code));
 const OMNI_TASK_TYPES = new Set(['reference', 'edit', 'extend', 'auto']);
+const MODEL_3D_SUBDIVISIONS = new Set(['low', 'medium', 'high']);
+const HYPER3D_MATERIALS = new Set(['PBR', 'Shaded', 'All', 'None']);
+const HYPER3D_MESH_MODES = new Set(['Quad', 'Raw']);
+const HITEM3D_RESOLUTIONS = new Set(['1536', '1536pro']);
+const MODEL_3D_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'fbx', 'usd', 'usdz']);
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -37,9 +43,11 @@ const MIME = {
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
   '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.tga': 'image/x-tga',
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
   '.pcm': 'application/octet-stream',
@@ -47,6 +55,15 @@ const MIME = {
   '.opus': 'audio/ogg',
   '.srt': 'text/plain; charset=utf-8',
   '.jsonl': 'application/x-ndjson; charset=utf-8',
+  '.zip': 'application/zip',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.obj': 'text/plain; charset=utf-8',
+  '.mtl': 'text/plain; charset=utf-8',
+  '.stl': 'model/stl',
+  '.fbx': 'application/octet-stream',
+  '.usd': 'application/octet-stream',
+  '.usdz': 'model/vnd.usdz+zip',
   '.bin': 'application/octet-stream',
 };
 
@@ -639,8 +656,160 @@ export function validateAudioGeneration(input, uploads, spec = AUDIO_MODELS[0], 
   };
 }
 
+// 解析 Hyper3D 的 bbox_condition（接受 "[100,100,100]" 或 "100, 100, 100"）。
+function normalizeBboxCondition(raw) {
+  if (raw === undefined || raw === null) return '';
+  assert(typeof raw === 'string', '模型边界（bbox_condition）格式不正确。');
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const cleaned = trimmed.replace(/^\[/, '').replace(/\]$/, '').trim();
+  const parts = cleaned.split(/[\s,，]+/).filter(Boolean);
+  assert(parts.length === 3, '模型边界（bbox_condition）需填写 3 个正整数，例如 100,100,100。');
+  const nums = parts.map(part => Number(part));
+  assert(nums.every(n => Number.isInteger(n) && n > 0 && n <= 100000), '模型边界（bbox_condition）的宽、高、长需为 1–100000 的正整数。');
+  return `[${nums.join(',')}]`;
+}
+
+// 校验 3D 生成三类官方模型（Seed3D 2.0 / Hyper3D Gen2 / Hitem3D 2.0）的素材约束与产物参数。
+export function validateModel3dGeneration(input, uploads, spec = MODEL_3D_MODELS[0]) {
+  const provider = spec.provider || 'seed3d';
+  const p = input.parameters ?? {};
+  assert(p && typeof p === 'object' && !Array.isArray(p), '3D 生成参数格式不正确。');
+
+  const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+  if (spec.supportsTextPrompt) {
+    const maxLen = spec.maxPromptLength || 400;
+    assert(prompt.length <= maxLen, `${spec.name} 提示词长度不能超过 ${maxLen} 个字符。`);
+  } else {
+    assert(!prompt, `${spec.name} 仅支持图生 3D，不支持文本提示词，请清空提示词。`);
+  }
+
+  const ids = input.assetIds ?? [];
+  assert(Array.isArray(ids) && ids.length <= spec.maxReferences && ids.every(id => typeof id === 'string'), `${spec.name} 最多支持 ${spec.maxReferences} 张参考图片。`);
+  const assets = ids.map(id => uploads.find(item => item.id === id));
+  assert(assets.every(Boolean), '部分参考图片不存在，请重新上传。');
+  assert(assets.every(item => !item.kind || item.kind === 'image'), '3D 生成仅支持参考图片，请先移除视频、音频或音色素材。');
+
+  if (spec.supportsTextTo3d) {
+    assert(prompt.length > 0 || assets.length > 0, `请填写英文提示词，或上传 1–${spec.maxReferences} 张参考图片。`);
+  } else {
+    assert(assets.length >= (spec.minImages || 1), `${spec.name} 至少需要上传 ${spec.minImages || 1} 张参考图片。`);
+  }
+
+  const allowedFormats = Array.isArray(spec.imageFormats) && spec.imageFormats.length ? spec.imageFormats : Object.keys(IMAGE_TYPES);
+  const maxImageBytes = (spec.maxImageSizeMB || 30) * MB;
+  for (const asset of assets) {
+    if (asset.mime) {
+      assert(allowedFormats.includes(asset.mime), `${spec.name} 仅支持 ${allowedFormats.map(m => m.split('/')[1].toUpperCase()).join(' / ')} 格式图片。`);
+    }
+    if (typeof asset.size === 'number') {
+      assert(provider === 'seed3d' ? asset.size < maxImageBytes : asset.size <= maxImageBytes, `${spec.name} 单张参考图片不能超过 ${spec.maxImageSizeMB || 30}MB。`);
+    }
+    if (asset.width && asset.height) {
+      const w = asset.width;
+      const h = asset.height;
+      if (spec.imageDimensionRule === 'seed3d') {
+        assert(Math.min(w, h) >= 300 && Math.max(w, h) <= 6000 && w / h >= 0.4 && w / h <= 2.5,
+          `${spec.name} 参考图片宽高需为 300–6000px，宽高比需在 0.4–2.5 之间。`);
+      } else {
+        assert(w * h < 4096 * 4096, `${spec.name} 参考图片总像素需小于 4096 × 4096。`);
+      }
+    }
+  }
+
+  const fileformat = p.fileformat ?? spec.defaultFileFormat ?? 'glb';
+  assert(spec.fileFormats.includes(fileformat), `${spec.name} 仅支持 ${spec.fileFormats.map(f => f.toUpperCase()).join('、')} 格式输出。`);
+
+  const subdivisionlevel = p.subdivisionlevel ?? spec.defaultSubdivisionLevel ?? 'medium';
+  assert(MODEL_3D_SUBDIVISIONS.has(subdivisionlevel), '多边形面数等级仅支持 low、medium 或 high。');
+
+  const material = p.material ?? 'PBR';
+  assert(HYPER3D_MATERIALS.has(material), '材质类型仅支持 PBR、Shaded、All 或 None。');
+
+  const mesh_mode = p.mesh_mode ?? 'Quad';
+  assert(HYPER3D_MESH_MODES.has(mesh_mode), '网格形状仅支持 Quad（四边面）或 Raw（三角面）。');
+
+  let quality_override = null;
+  if (p.quality_override !== undefined && p.quality_override !== null && p.quality_override !== '') {
+    const val = Number(p.quality_override);
+    if (provider === 'hyper3d') {
+      const minFaces = mesh_mode === 'Raw' ? 500 : 1000;
+      const maxFaces = mesh_mode === 'Raw' ? 1000000 : 200000;
+      assert(Number.isInteger(val) && val >= minFaces && val <= maxFaces, `${mesh_mode === 'Raw' ? '三角面（Raw）' : '四边面（Quad）'}自定义面数范围为 ${minFaces.toLocaleString()}–${maxFaces.toLocaleString()}。`);
+      quality_override = val;
+    }
+  }
+
+  const addons = p.addons ?? '';
+  assert(addons === '' || addons === 'HighPack', '纹理增强仅支持默认（2K）或 HighPack（4K）。');
+
+  for (const flag of ['hd_texture', 'use_original_alpha', 'TAPose']) {
+    assert(p[flag] === undefined || typeof p[flag] === 'boolean', `${flag} 必须是布尔值。`);
+  }
+  const hd_texture = p.hd_texture ?? false;
+  const use_original_alpha = p.use_original_alpha ?? false;
+  const TAPose = p.TAPose ?? false;
+
+  let seed = null;
+  if (p.seed !== undefined && p.seed !== null && p.seed !== '') {
+    const val = Number(p.seed);
+    if (provider === 'hyper3d') {
+      assert(Number.isInteger(val) && val >= 0 && val <= 65535, '随机种子（seed）应为 0–65535 之间的整数。');
+      seed = val;
+    }
+  }
+
+  const bbox_condition = provider === 'hyper3d' ? normalizeBboxCondition(p.bbox_condition) : '';
+
+  const resolution = p.resolution ?? '1536';
+  assert(HITEM3D_RESOLUTIONS.has(resolution), 'Hitem3D 分辨率仅支持 1536 或 1536pro。');
+
+  const face = p.face !== undefined && p.face !== null && p.face !== '' ? Number(p.face) : 2000000;
+  if (provider === 'hitem3d') {
+    assert(Number.isInteger(face) && face >= 100000 && face <= 2000000, 'Hitem3D 模型面数需为 100,000–2,000,000 之间的整数。');
+  }
+
+  const request_type = p.request_type !== undefined ? Number(p.request_type) : 3;
+  assert(request_type === 1 || request_type === 3, 'Hitem3D 请求类型仅支持 1（纯几何白模）或 3（几何与纹理）。');
+
+  const rawMultiBit = typeof p.multi_images_bit === 'string' ? p.multi_images_bit.trim() : '';
+  let multi_images_bit = '';
+  if (provider === 'hitem3d' && rawMultiBit) {
+    assert(/^[01]{4}$/.test(rawMultiBit), '多视图位图标识（multi_images_bit）应为 4 位 0/1 字符串（依次表示前、后、左、右视图）。');
+    const ones = [...rawMultiBit].filter(ch => ch === '1').length;
+    assert(ones === assets.length, `多视图位图标识中有 ${ones} 个视图位为 1，但当前上传了 ${assets.length} 张图片，两者数量必须一致。`);
+    multi_images_bit = rawMultiBit;
+  }
+
+  // 非对象存储模式下，内联 Base64 总请求体需小于 64MB。
+  const inlineBase64Bytes = assets.reduce((sum, asset) => sum + Math.ceil((asset.size || 0) / 3) * 4, 0);
+  assert(inlineBase64Bytes + Buffer.byteLength(prompt) + 16384 < 64 * MB, '参考图片合计体积过大，请压缩图片；Base64 请求上限为 64MB。');
+
+  return {
+    prompt,
+    assets,
+    parameters: {
+      fileformat,
+      subdivisionlevel,
+      material,
+      mesh_mode,
+      quality_override,
+      addons,
+      hd_texture,
+      use_original_alpha,
+      TAPose,
+      seed,
+      bbox_condition,
+      resolution,
+      face: provider === 'hitem3d' ? face : 2000000,
+      request_type: provider === 'hitem3d' ? request_type : 3,
+      multi_images_bit,
+    },
+  };
+}
+
 export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000, audioTimeout = 900000 } = {}) {
-  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios'), join(dataDir, 'voice-previews')]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios'), join(dataDir, 'models3d'), join(dataDir, 'voice-previews')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
   const db = await loadJSON(dbPath, { conversations: [], uploads: [], folders: [], voices: [] });
@@ -1081,6 +1250,133 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
     return asset.remoteUrl;
   }
+  async function resolveOrUploadImageUrlForStorage(asset, storage, extraSignal) {
+    // 若该图片已上传至当前配置的对象存储桶，直接刷新预签名链接避免重复上传。
+    if (storage.provider === 'oss' && asset.oss?.key && storage.config.bucket === asset.oss.bucket) {
+      return resolveOssAccessUrl({
+        ...storage.config,
+        region: asset.oss.region || storage.config.region,
+        endpoint: asset.oss.endpoint || storage.config.endpoint,
+        publicBaseUrl: asset.oss.publicBaseUrl ?? storage.config.publicBaseUrl,
+      }, asset.oss.key);
+    }
+    if (storage.provider === 'cos' && asset.cos?.key && storage.config.bucket === asset.cos.bucket) {
+      return resolveCosAccessUrl({
+        ...storage.config,
+        region: asset.cos.region || storage.config.region,
+        endpoint: asset.cos.endpoint || storage.config.endpoint,
+        publicBaseUrl: asset.cos.publicBaseUrl ?? storage.config.publicBaseUrl,
+      }, asset.cos.key);
+    }
+    if (storage.provider === 'tos' && asset.tos?.key && storage.config.bucket === asset.tos.bucket) {
+      return await resolveTosAccessUrlAsync({
+        ...storage.config,
+        region: asset.tos.region || storage.config.region,
+        endpoint: asset.tos.endpoint || storage.config.endpoint,
+        publicBaseUrl: asset.tos.publicBaseUrl ?? storage.config.publicBaseUrl,
+      }, asset.tos.key, { signal: AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(30000)]), veBin });
+    }
+    const targetPath = join(dataDir, 'uploads', asset.filename);
+    const fileStat = await stat(targetPath);
+    const hash = createHash('sha256');
+    if (storage.provider === 'tos') {
+      for await (const chunk of createReadStream(targetPath)) hash.update(chunk);
+    }
+    const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const objectKey = `${storage.config.prefix}/${dateFolder}/${asset.filename}`;
+    const signal = AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(120000)]);
+    const contentType = asset.mime || 'image/png';
+    const uploaded = storage.provider === 'cos'
+      ? await putFileToCos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
+      : storage.provider === 'oss'
+        ? await putFileToOss({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
+        : await putFileToTos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, sha256: hash.digest('hex'), signal, veBin });
+    const meta = {
+      bucket: storage.config.bucket,
+      region: storage.config.region,
+      endpoint: storage.config.endpoint,
+      key: uploaded.key,
+      ...(storage.config.publicBaseUrl ? { publicBaseUrl: storage.config.publicBaseUrl } : {}),
+    };
+    const updateEntry = entry => {
+      entry.remoteUrl = uploaded.url;
+      entry.remoteSource = storage.provider;
+      delete entry.tos;
+      delete entry.cos;
+      delete entry.oss;
+      entry[storage.provider] = meta;
+    };
+    updateEntry(asset);
+    const uploadEntry = db.uploads.find(a => a.id === asset.id);
+    if (uploadEntry && uploadEntry !== asset) updateEntry(uploadEntry);
+    await save();
+    return uploaded.url;
+  }
+  async function model3dPayloadFor(run, signal) {
+    const spec = getModel(run.modelProfile || run.model) || MODEL_3D_MODELS[0];
+    const provider = spec.provider || 'seed3d';
+    const p = run.parameters;
+    const storage = activeStorage();
+    const imageUrls = [];
+    for (const asset of run.assets) {
+      if (signal?.aborted) throw signal.reason;
+      if (provider === 'hitem3d' && storage.configured) {
+        imageUrls.push(await resolveOrUploadImageUrlForStorage(asset, storage, signal));
+      } else {
+        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
+        imageUrls.push(`data:${asset.mime};base64,${bytes.toString('base64')}`);
+      }
+    }
+    if (provider === 'hyper3d') {
+      const flags = [
+        `--fileformat ${p.fileformat || 'glb'}`,
+        `--material ${p.material || 'PBR'}`,
+        `--mesh_mode ${p.mesh_mode || 'Quad'}`,
+      ];
+      if (typeof p.quality_override === 'number') {
+        flags.push(`--quality_override ${p.quality_override}`);
+      } else {
+        flags.push(`--subdivisionlevel ${p.subdivisionlevel || 'medium'}`);
+      }
+      if (p.hd_texture) flags.push('--hd_texture true');
+      if (p.addons === 'HighPack') flags.push('--addons HighPack');
+      if (p.use_original_alpha) flags.push('--use_original_alpha true');
+      if (p.TAPose) flags.push('--TAPose true');
+      if (p.bbox_condition) flags.push(`--bbox_condition ${p.bbox_condition}`);
+      const text = [run.prompt, flags.join(' ')].filter(Boolean).join(' ');
+      const content = [
+        { type: 'text', text },
+        ...imageUrls.map(url => ({ type: 'image_url', image_url: { url } })),
+      ];
+      return {
+        model: run.model,
+        content,
+        ...(typeof p.seed === 'number' ? { seed: p.seed } : {}),
+      };
+    }
+    if (provider === 'hitem3d') {
+      const ffCode = HITEM3D_FILEFORMAT_CODES[p.fileformat || 'glb'] || 2;
+      const flags = [
+        `--resolution ${p.resolution || '1536'}`,
+        `--request_type ${p.request_type === 1 ? 1 : 3}`,
+        `--ff ${ffCode}`,
+        `--face ${typeof p.face === 'number' ? p.face : 2000000}`,
+      ];
+      if (p.multi_images_bit) flags.push(`--multi_images_bit ${p.multi_images_bit}`);
+      const content = [
+        { type: 'text', text: flags.join(' ') },
+        ...imageUrls.map(url => ({ type: 'image_url', image_url: { url } })),
+      ];
+      return { model: run.model, content };
+    }
+    // 默认：Doubao Seed3D 2.0
+    const text = `--subdivisionlevel ${p.subdivisionlevel || 'medium'} --fileformat ${p.fileformat || 'glb'}`;
+    const content = [
+      { type: 'text', text },
+      ...imageUrls.map(url => ({ type: 'image_url', image_url: { url } })),
+    ];
+    return { model: run.model, content };
+  }
   async function payloadFor(run, signal) {
     const content = run.prompt ? [{ type: 'text', text: run.prompt }] : [];
     let imageIndex = 0;
@@ -1110,11 +1406,12 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (mode === 'before_submit') return '已在发送请求前手动中断，未调用方舟音频生成接口，不会产生计费。';
       return '已断开本地音频请求连接。方舟音频生成接口为同步请求，暂不支持云端取消；若云端已完成推理，仍可能产生计费。';
     }
-    if (mode === 'before_submit') return '已在提交前手动中断，未向方舟创建视频生成任务，不会产生计费。';
+    const taskLabel = run.kind === '3d' ? '3D 生成' : '视频生成';
+    if (mode === 'before_submit') return `已在提交前手动中断，未向方舟创建${taskLabel}任务，不会产生计费。`;
     if (mode === 'local_submit') return '已中止本地提交等待。请求可能已到达方舟，请留意方舟控制台任务列表；若已创建任务，可用任务 ID 恢复追踪。';
-    if (mode === 'remote') return '已取消方舟云端排队中的视频生成任务，不会进入生成或计费。';
+    if (mode === 'remote') return `已取消方舟云端排队中的${taskLabel}任务，不会进入生成或计费。`;
     if (detail) return `无法取消方舟云端任务（${detail}），已停止本地等待与轮询。云端任务仍可能继续执行并计费，如需获取结果可点击「继续追踪」。`;
-    return '方舟 API 仅支持取消排队中的任务，暂不支持取消已进入生成中的视频任务。已停止本地等待与轮询，云端任务仍可能继续执行并计费；如需获取结果可点击「继续追踪」。';
+    return `方舟 API 仅支持取消排队中的任务，暂不支持取消已进入生成中的${taskLabel}任务。已停止本地等待与轮询，云端任务仍可能继续执行并计费；如需获取结果可点击「继续追踪」。`;
   }
   function markCancelled(run, mode, detail = '') {
     run.status = 'cancelled';
@@ -1147,7 +1444,27 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       await changed();
       return run;
     }
-    if (remote.status === 'succeeded' && typeof remote.content?.video_url === 'string') {
+    if (run.kind === '3d' && remote.status === 'succeeded' && typeof remote.content?.file_url === 'string') {
+      run.status = 'succeeded';
+      delete run.error;
+      delete run.pollError;
+      delete run.cancelMode;
+      delete run.cancelMessage;
+      pollFailures.delete(run.id);
+      nextPoll.delete(run.id);
+      run.result = {
+        remoteUrl: remote.content.file_url,
+        fileformat: remote.fileformat || run.parameters?.fileformat || 'glb',
+        ...(remote.subdivisionlevel ? { subdivisionlevel: remote.subdivisionlevel } : {}),
+        usage: remote.usage,
+        cacheStatus: 'pending',
+      };
+      run.updatedAt = new Date().toISOString();
+      await changed();
+      background(() => cacheModel3d(run));
+      return run;
+    }
+    if (run.kind !== '3d' && remote.status === 'succeeded' && typeof remote.content?.video_url === 'string') {
       run.status = 'succeeded';
       delete run.error;
       delete run.pollError;
@@ -1203,7 +1520,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   async function submit(run, controller = new AbortController()) {
     let sent = false;
     try {
-      const payload = await payloadFor(run, controller.signal);
+      const payload = run.kind === '3d' ? await model3dPayloadFor(run, controller.signal) : await payloadFor(run, controller.signal);
       if (controller.signal.aborted || cancelling.has(run.id)) {
         markCancelled(run, 'before_submit');
         await changed();
@@ -1754,7 +2071,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     finally { referencingImages.delete(id); }
   }
   async function referenceFromVideo(run) {
-    assert(run.kind !== 'image' && run.kind !== 'audio' && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
+    assert((!run.kind || run.kind === 'video') && run.status === 'succeeded' && (run.result?.remoteUrl || run.result?.localUrl), '视频生成完成后才能作为参考视频引用。', 409);
     const id = `generated-video-${run.id}`;
     const inflight = referencingVideos.get(id);
     if (inflight) return inflight;
@@ -1872,6 +2189,90 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     try { return await task; }
     finally { referencingVideos.delete(id); }
   }
+  async function cacheModel3d(run) {
+    if (!run.result?.remoteUrl || run.result.localUrl || downloading.has(run.id)) return;
+    downloading.add(run.id);
+    run.result.cacheStatus = 'saving';
+    delete run.result.cacheError;
+    await changed();
+    const tempPath = join(dataDir, 'models3d', `${run.id}.download`);
+    const extractDir = join(dataDir, 'models3d', run.id);
+    try {
+      const remote = new URL(run.result.remoteUrl);
+      assert(remote.protocol === 'https:' || (apiBase !== API_BASE && remote.protocol === 'http:'), '3D 产物地址协议不受支持。');
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]);
+      const response = await fetch(remote, { signal });
+      assert(response.ok && response.body, `3D 产物保存失败（HTTP ${response.status}）。`, 502);
+      const maxBytes = 500 * MB;
+      assert(!response.headers.get('content-length') || Number(response.headers.get('content-length')) <= maxBytes, '3D 产物超过本地 500MB 保存上限。');
+      let length = 0;
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          length += chunk.length;
+          callback(length > maxBytes ? new Error('3D 产物超过本地 500MB 保存上限。') : null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(response.body), limiter, createWriteStream(tempPath, { mode: 0o600 }), { signal });
+      assert(length > 0, '3D 产物文件为空。', 502);
+      const bytes = await readFile(tempPath);
+      if (isZipBuffer(bytes)) {
+        const filename = `${run.id}.zip`;
+        const finalPath = join(dataDir, 'models3d', filename);
+        await rename(tempPath, finalPath);
+        run.result.filename = filename;
+        run.result.localUrl = `/media/models3d/${filename}`;
+        run.result.archive = true;
+        run.result.fileSize = bytes.length;
+        try {
+          await rm(extractDir, { recursive: true, force: true });
+          const { files } = await extractZipBuffer(bytes, extractDir);
+          const listed = files.map(file => ({
+            path: file.path,
+            size: file.size,
+            url: `/media/models3d/${run.id}/${file.path.split('/').map(encodeURIComponent).join('/')}`,
+          }));
+          run.result.files = listed;
+          const primary = pickPrimary3dModel(files);
+          if (primary) {
+            run.result.previewFile = primary.path;
+            run.result.previewFormat = primary.format;
+            run.result.previewUrl = `/media/models3d/${run.id}/${primary.path.split('/').map(encodeURIComponent).join('/')}`;
+          }
+        } catch (extractError) {
+          // 即使解压失败也保留原始 .zip 下载，避免丢失已付费生成的 3D 产物。
+          await rm(extractDir, { recursive: true, force: true }).catch(() => {});
+          run.result.cacheError = `已保存原始压缩包，但自动解压预览失败：${clean(extractError.message)}`;
+        }
+        run.result.cacheStatus = 'saved';
+      } else {
+        const detectedExt = isGlbBuffer(bytes)
+          ? 'glb'
+          : (MODEL_3D_EXTENSIONS.has((run.result.fileformat || run.parameters?.fileformat || '').toLowerCase())
+            ? (run.result.fileformat || run.parameters.fileformat).toLowerCase()
+            : 'glb');
+        const filename = `${run.id}.${detectedExt}`;
+        const finalPath = join(dataDir, 'models3d', filename);
+        await rename(tempPath, finalPath);
+        const localUrl = `/media/models3d/${filename}`;
+        run.result.filename = filename;
+        run.result.localUrl = localUrl;
+        run.result.archive = false;
+        run.result.fileSize = bytes.length;
+        run.result.previewFile = filename;
+        run.result.previewFormat = detectedExt;
+        run.result.previewUrl = localUrl;
+        run.result.files = [{ path: filename, size: bytes.length, url: localUrl }];
+        run.result.cacheStatus = 'saved';
+      }
+    } catch (error) {
+      await unlink(tempPath).catch(() => {});
+      run.result.cacheStatus = 'failed';
+      run.result.cacheError = clean(error.message);
+    } finally {
+      downloading.delete(run.id);
+      await changed();
+    }
+  }
   async function cacheVideo(run) {
     if (!run.result?.remoteUrl || run.result.localUrl || downloading.has(run.id)) return;
     downloading.add(run.id);
@@ -1922,14 +2323,26 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
       if (result.error) run.error = { code: clean(result.error.code), message: clean(result.error.message) };
       if (result.status === 'cancelled') {
         run.cancelMode ??= 'remote';
-        run.cancelMessage ??= '该视频生成任务已在方舟云端取消。';
+        run.cancelMessage ??= run.kind === '3d' ? '该 3D 生成任务已在方舟云端取消。' : '该视频生成任务已在方舟云端取消。';
       }
       if (result.status === 'succeeded') {
-        assert(typeof result.content?.video_url === 'string', '任务已完成，但尚未返回视频地址。', 502);
-        run.result = { remoteUrl: result.content.video_url, resolution: result.resolution, ratio: result.ratio, duration: result.duration, seed: result.seed, usage: result.usage, cacheStatus: 'pending' };
+        if (run.kind === '3d') {
+          assert(typeof result.content?.file_url === 'string', '任务已完成，但尚未返回 3D 文件地址。', 502);
+          assert(isAllowedRemoteProtocol(result.content.file_url, apiBase), '3D 文件下载地址协议不受支持。', 502);
+          run.result = {
+            remoteUrl: result.content.file_url,
+            fileformat: result.fileformat || run.parameters?.fileformat || 'glb',
+            ...(result.subdivisionlevel ? { subdivisionlevel: result.subdivisionlevel } : {}),
+            usage: result.usage,
+            cacheStatus: 'pending',
+          };
+        } else {
+          assert(typeof result.content?.video_url === 'string', '任务已完成，但尚未返回视频地址。', 502);
+          run.result = { remoteUrl: result.content.video_url, resolution: result.resolution, ratio: result.ratio, duration: result.duration, seed: result.seed, usage: result.usage, cacheStatus: 'pending' };
+        }
       }
       await changed();
-      if (run.result) background(() => cacheVideo(run));
+      if (run.result) background(() => run.kind === '3d' ? cacheModel3d(run) : cacheVideo(run));
       nextPoll.set(run.id, Date.now() + pollInterval);
     } catch (error) {
       if (pollController.signal.aborted || cancelling.has(run.id) || !['queued', 'running'].includes(run.status)) return;
@@ -2017,6 +2430,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     if (run.result?.cacheStatus === 'saving') run.result.cacheStatus = 'pending';
     if (run.status === 'succeeded' && ['pending', undefined].includes(run.result?.cacheStatus)) {
       if (run.kind === 'audio') background(() => cacheAudio(run));
+      else if (run.kind === '3d') { if (!run.result?.localUrl) background(() => cacheModel3d(run)); }
       else if (!run.result?.localUrl) background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
     }
   }
@@ -2062,7 +2476,9 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           ? 'seedream'
           : file.includes('/audios/')
             ? 'seedaudio'
-            : 'seedance';
+            : file.includes('/models3d/')
+              ? 'seed3d'
+              : 'seedance';
       headers['Content-Disposition'] = `attachment; filename="${prefix}-${file.split('/').pop()}"`;
     }
     const range = req.headers.range;
@@ -2089,7 +2505,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; connect-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
     try {
       const host = req.headers.host || '';
       const hostname = new URL(`http://${host}`).hostname;
@@ -2116,7 +2532,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         }
         if (input.clearKey === true) delete updated.apiKey;
         if (input.model !== undefined) {
-          assert(typeof input.model === 'string' && (getModel(input.model.trim()) || /^ep-[\w-]{1,140}$/.test(input.model.trim())), '请选择受支持的 Seedance / Seedream / Seed Audio 模型，或填写 ep- 接入点 ID。');
+          assert(typeof input.model === 'string' && (getModel(input.model.trim()) || /^ep-[\w-]{1,140}$/.test(input.model.trim())), '请选择受支持的 Seedance / Seedream / Seed Audio / 3D 生成模型，或填写 ep- 接入点 ID。');
           updated.model = input.model.trim();
         }
         if (input.modelProfile !== undefined) {
@@ -2533,7 +2949,9 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           ? validateImageGeneration(input, db.uploads, spec)
           : spec.kind === 'audio'
             ? validateAudioGeneration(input, db.uploads, spec, { allowHttpUrl: apiBase !== API_BASE })
-            : validateGeneration(input, db.uploads, spec);
+            : spec.kind === '3d'
+              ? validateModel3dGeneration(input, db.uploads, spec)
+              : validateGeneration(input, db.uploads, spec);
         let conversation = input.conversationId ? db.conversations.find(c => c.id === input.conversationId) : null;
         if (input.conversationId) assert(conversation, '会话不存在，请新建会话。', 404);
         const now = new Date().toISOString();
@@ -2543,7 +2961,9 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             ? (validated.parameters.taskType === 'dubbing'
               ? `视频翻配 · ${DUBBING_LANGUAGES.find(l => l.code === validated.parameters.target_language)?.label || validated.parameters.target_language}`
               : validated.parameters.taskType === 'separate' ? '音频分轨创作' : '音频生成创作')
-            : (validated.assets.some(a => a.kind === 'video') ? '参考视频创作' : '参考图片创作');
+            : spec.kind === '3d'
+              ? `3D 生成 · ${validated.assets[0]?.name?.replace(/\.[^.]+$/, '').slice(0, 14) || spec.name}`
+              : (validated.assets.some(a => a.kind === 'video') ? '参考视频创作' : '参考图片创作');
           conversation = { id: randomUUID(), title: validated.prompt.slice(0, 24) || fallbackTitle, createdAt: now, updatedAt: now, runs: [] };
           db.conversations.unshift(conversation);
         }
@@ -2561,6 +2981,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         assert(!runs.some(r => ACTIVE.has(r.status) || downloading.has(r.id) || cancelling.has(r.id)), '仍有任务在生成或保存，请完成后再清空。', 409);
         const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
         const files = new Set();
+        const dirs = new Set();
         const usedUploads = new Set();
         for (const run of runs) {
           for (const asset of run.assets) {
@@ -2581,6 +3002,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
               const name = safeName(sub?.filename);
               if (name) files.add(join(dataDir, 'audios', name));
             }
+          } else if (run.kind === '3d') {
+            const name = safeName(run.result?.filename);
+            if (name) files.add(join(dataDir, 'models3d', name));
+            if (safeName(run.id)) dirs.add(join(dataDir, 'models3d', run.id));
           } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
         }
         const conversations = db.conversations.length;
@@ -2593,9 +3018,12 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         // History is persisted before files are removed, so an interrupted
         // cleanup leaves unreferenced files instead of records pointing at
         // deleted media. ENOENT counts as removed; other failures are logged.
-        const results = await Promise.allSettled([...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })));
+        const results = await Promise.allSettled([
+          ...[...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })),
+          ...[...dirs].map(dir => rm(dir, { recursive: true, force: true })),
+        ]);
         for (const result of results) if (result.status === 'rejected') console.error('清空记录时删除文件失败:', clean(result.reason?.message));
-        return json(res, 200, { ok: true, conversations, files: results.filter(r => r.status === 'fulfilled').length });
+        return json(res, 200, { ok: true, conversations, files: results.slice(0, files.size).filter(r => r.status === 'fulfilled').length });
       }
       if (path === '/api/folders' && req.method === 'POST') {
         const input = await jsonBody(req);
@@ -2626,6 +3054,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           const stillUsed = new Set(survivors.flatMap(c => c.runs).flatMap(r => r.assets).map(a => a?.id));
           const safeName = name => typeof name === 'string' && /^[\w.-]{1,200}$/.test(name) && !name.startsWith('.') ? name : null;
           const files = new Set();
+          const dirs = new Set();
           const usedUploads = new Set();
           for (const run of members.flatMap(c => c.runs)) {
             for (const asset of run.assets) {
@@ -2646,6 +3075,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
                 const name = safeName(sub?.filename);
                 if (name) files.add(join(dataDir, 'audios', name));
               }
+            } else if (run.kind === '3d') {
+              const name = safeName(run.result?.filename);
+              if (name) files.add(join(dataDir, 'models3d', name));
+              if (safeName(run.id)) dirs.add(join(dataDir, 'models3d', run.id));
             } else if (run.result?.localUrl) files.add(join(dataDir, 'videos', `${run.id}.mp4`));
           }
           db.conversations = db.conversations.filter(c => c.folderId !== folder.id);
@@ -2655,9 +3088,12 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           db.uploads = db.uploads.filter(asset => !usedUploads.has(asset.id) || stillUsed.has(asset.id));
           await changed();
           // 先持久化再删除文件：中断的清理只留下无引用文件，不会留下指向已删除媒体的记录。
-          const results = await Promise.allSettled([...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })));
+          const results = await Promise.allSettled([
+            ...[...files].map(file => unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; })),
+            ...[...dirs].map(dir => rm(dir, { recursive: true, force: true })),
+          ]);
           for (const result of results) if (result.status === 'rejected') console.error('删除文件夹时删除文件失败:', clean(result.reason?.message));
-          return json(res, 200, { ok: true, conversations: members.length, files: results.filter(r => r.status === 'fulfilled').length });
+          return json(res, 200, { ok: true, conversations: members.length, files: results.slice(0, files.size).filter(r => r.status === 'fulfilled').length });
         }
       }
       const conversationRoute = path.match(/^\/api\/conversations\/([\w-]+)$/);
@@ -2702,6 +3138,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
               assert(options && typeof options === 'object' && !Array.isArray(options), '请求格式不正确。');
             }
           }
+          assert(run.kind !== '3d', '3D 产物文件不能直接作为图片/视频参考素材；可在 3D 预览中截取视角作为参考图。', 400);
           return json(res, 200, await (run.kind === 'image' ? referenceFromImage(run) : run.kind === 'audio' ? referenceFromAudio(run, options) : referenceFromVideo(run)));
         }
         if (taskRoute[2] === 'cancel') return json(res, 200, await cancelTask(run));
@@ -2710,6 +3147,9 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
           if (run.kind === 'audio') {
             assert(Boolean(run.result?.audios?.length || run.result?.videoRemoteUrl), '尚未生成可保存的音频或视频结果。');
             background(() => cacheAudio(run));
+          } else if (run.kind === '3d') {
+            assert(run.result?.remoteUrl, '尚未生成可保存的 3D 产物。');
+            background(() => cacheModel3d(run));
           } else {
             assert(run.result?.remoteUrl, '尚未生成可保存的结果。');
             background(() => run.kind === 'image' ? cacheImage(run) : cacheVideo(run));
@@ -2717,10 +3157,10 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         }
         if (taskRoute[2] === 'recover') {
           const canRecover = run.kind !== 'image' && run.kind !== 'audio' && (run.status === 'unknown' || (run.status === 'cancelled' && (run.cancelMode === 'local' || run.cancelMode === 'local_submit')));
-          assert(canRecover, '此任务不支持通过视频任务 ID 恢复。');
+          assert(canRecover, '此任务不支持通过任务 ID 恢复。');
           const input = await jsonBody(req);
           const taskId = input.taskId !== undefined ? input.taskId : run.taskId;
-          assert(typeof taskId === 'string' && /^cgt-[a-zA-Z0-9_-]{4,180}$/.test(taskId), '请填写方舟控制台中的 cgt- 视频任务 ID。');
+          assert(typeof taskId === 'string' && /^cgt-[a-zA-Z0-9_-]{4,180}$/.test(taskId), '请填写方舟控制台中的 cgt- 任务 ID。');
           run.taskId = taskId;
           run.status = 'queued';
           delete run.error;
@@ -2740,8 +3180,22 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         if (upload) return await serveFile(req, res, join(dataDir, 'uploads', upload.filename));
         const image = allRuns().find(r => r.kind === 'image' && r.result?.localUrl === path);
         if (image) return await serveFile(req, res, join(dataDir, 'images', image.result.filename), url.searchParams.has('download'));
-        const video = allRuns().find(r => r.kind !== 'image' && r.kind !== 'audio' && r.result?.localUrl === path);
+        const video = allRuns().find(r => (!r.kind || r.kind === 'video') && r.result?.localUrl === path);
         if (video) return await serveFile(req, res, join(dataDir, 'videos', `${video.id}.mp4`), url.searchParams.has('download'));
+        if (path.startsWith('/media/models3d/')) {
+          const model3dDirect = allRuns().find(r => r.kind === '3d' && r.result?.localUrl === path && r.result?.filename);
+          if (model3dDirect) return await serveFile(req, res, join(dataDir, 'models3d', model3dDirect.result.filename), url.searchParams.has('download'));
+          for (const run of allRuns()) {
+            if (run.kind !== '3d' || !Array.isArray(run.result?.files)) continue;
+            const matchedFile = run.result.files.find(item => item?.url === path);
+            if (matchedFile && typeof matchedFile.path === 'string') {
+              const target = run.result.archive
+                ? join(dataDir, 'models3d', run.id, ...matchedFile.path.split('/'))
+                : join(dataDir, 'models3d', matchedFile.path);
+              return await serveFile(req, res, target, url.searchParams.has('download'));
+            }
+          }
+        }
         if (path.startsWith('/media/voice-previews/')) {
           const match = path.match(/^\/media\/voice-previews\/(voice-[a-f0-9]{24}\.(?:mp3|wav))$/);
           if (match) return await serveFile(req, res, join(dataDir, 'voice-previews', match[1]));

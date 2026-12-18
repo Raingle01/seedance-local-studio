@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Ban, Check, Clock3, Copy, Download, Expand, ImagePlus, LoaderCircle, Pencil, RotateCcw, Square } from 'lucide-react';
+import { AlertTriangle, Ban, Box, Check, Clock3, Copy, Download, Expand, ImagePlus, LoaderCircle, Pencil, RotateCcw, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -13,9 +13,10 @@ import { PromptBubble } from '@/components/prompt-bubble';
 import { cn } from '@/lib/utils';
 import type { ImageRun } from '@/types';
 
-export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: ImageRun; onReuse: (run: ImageRun) => void; onEdit: (run: ImageRun) => Promise<void>; onReference: (run: ImageRun) => Promise<void> }) {
+export function ImageRunCard({ run, onReuse, onEdit, onReference, onSendTo3d }: { run: ImageRun; onReuse: (run: ImageRun) => void; onEdit: (run: ImageRun) => Promise<void>; onReference: (run: ImageRun) => Promise<void>; onSendTo3d?: (run: ImageRun) => Promise<void> }) {
   const [editing, setEditing] = useState(false);
   const [referencing, setReferencing] = useState(false);
+  const [sending3d, setSending3d] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [imageError, setImageError] = useState(false);
   const result = run.result, p = run.parameters;
@@ -67,6 +68,7 @@ export function ImageRunCard({ run, onReuse, onEdit, onReference }: { run: Image
         <div className="mt-3 flex flex-wrap gap-2">
           <Button asChild size="sm" className="h-8 text-[11px] shadow-none"><a href={result.localUrl ? `${result.localUrl}?download=1` : result.remoteUrl} download={Boolean(result.localUrl)} target={result.localUrl ? undefined : '_blank'} rel="noreferrer"><Download />下载图片</a></Button>
           <Button variant="outline" size="sm" disabled={referencing || !result.localUrl} className="h-8 text-[11px]" onClick={async () => { setReferencing(true); try { await onReference(run); } finally { setReferencing(false); } }}>{referencing ? <LoaderCircle className="animate-spin" /> : <ImagePlus />}作为参考图</Button>
+          {onSendTo3d ? <Button variant="outline" size="sm" disabled={sending3d || !result.localUrl} className="h-8 text-[11px]" onClick={async () => { setSending3d(true); try { await onSendTo3d(run); } finally { setSending3d(false); } }}>{sending3d ? <LoaderCircle className="animate-spin" /> : <Box className="text-primary" />}转 3D 模型</Button> : null}
           <Button variant="outline" size="sm" disabled={editing || !result.localUrl} className="h-8 text-[11px]" onClick={async () => { setEditing(true); try { await onEdit(run); } finally { setEditing(false); } }}>{editing ? <LoaderCircle className="animate-spin" /> : <Pencil />}继续编辑</Button>
           <Button variant="outline" size="sm" className="h-8 text-[11px]" onClick={() => onReuse(run)}><RotateCcw />再次创作</Button>
           <Button variant="ghost" size="sm" className="h-8 text-[11px] text-muted-foreground" onClick={copy}><Copy />复制提示词</Button>
