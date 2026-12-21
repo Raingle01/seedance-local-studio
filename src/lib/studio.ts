@@ -2,7 +2,7 @@ import { DEFAULT_MODEL, ALL_MODELS, IMAGE_SIZES, DUBBING_LANGUAGES } from '../..
 import { detectImageMime, makeImageFileName, transcodeImageToPng } from '@/lib/clipboard';
 import type { Asset, AudioParameters, AudioTaskType, DialogueEnhancement, Draft, ImageParameters, Model, Model3dMaterial, Model3dMeshMode, Model3dParameters, Model3dSubdivisionLevel, OmniTaskType, Parameters } from '@/types';
 
-export const defaults: Parameters = { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 5, generate_audio: true, watermark: false };
+export const defaults: Parameters = { mode: 'reference', ratio: '16:9', resolution: '720p', duration: 5, generate_audio: true, watermark: false, output_format: 'mp4', return_last_frame: false, web_search: false };
 export const imageDefaults: ImageParameters = { ratio: 'auto', resolution: '2K', output_format: 'png', background: 'auto', watermark: false };
 export const model3dDefaults: Model3dParameters = {
   fileformat: 'glb',
@@ -53,7 +53,8 @@ export const videoAssetLimit = (model: Model, mode: Parameters['mode'], audioTas
   if (model.kind === 'audio') return audioTaskType === 'separate' ? 0 : (model.maxVideoReferences || 1);
   return model.kind === 'video' && mode === 'reference' ? (model.maxVideoReferences || 0) : 0;
 };
-export const audioAssetLimit = (model: Model, audioTaskType: AudioTaskType = 'generate') => {
+export const audioAssetLimit = (model: Model, audioTaskType: AudioTaskType = 'generate', mode: Parameters['mode'] = 'reference') => {
+  if (model.kind === 'video') return mode === 'reference' ? (model.maxAudioReferences || 0) : 0;
   if (model.kind !== 'audio') return 0;
   if (audioTaskType === 'separate') return 1;
   if (audioTaskType === 'dubbing') return 0;
@@ -64,6 +65,17 @@ export function assetFitsModel(asset: Partial<Pick<Asset, 'kind' | 'mime' | 'voi
     return model.kind === 'audio' && audioTaskType === 'generate';
   }
   if (isAudioAsset(asset)) {
+    if (model.kind === 'video') {
+      if (!(model.maxAudioReferences > 0)) return false;
+      const maxSizeMB = model.maxAudioSizeMB || 15;
+      if (typeof asset.size === 'number' && asset.size > maxSizeMB * 1024 * 1024) return false;
+      if (typeof asset.duration === 'number' && Number.isFinite(asset.duration)) {
+        const minDur = model.minAudioDuration || 2;
+        const maxDur = model.maxAudioDuration || 30;
+        if (asset.duration < minDur || asset.duration > maxDur) return false;
+      }
+      return true;
+    }
     if (model.kind !== 'audio' || audioTaskType === 'dubbing') return false;
     const maxSizeMB = audioTaskType === 'separate' ? (model.maxSeparateAudioSizeMB || 90) : (model.maxAudioSizeMB || 15);
     if (typeof asset.size === 'number' && asset.size > maxSizeMB * 1024 * 1024) return false;
@@ -202,8 +214,9 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   if (imageParameters.ratio !== 'auto' && !Object.hasOwn(IMAGE_SIZES['2K'], imageParameters.ratio)) imageParameters.ratio = 'auto';
   if (imageParameters.background === 'transparent') imageParameters.output_format = 'png';
   if (spec.kind === 'image' || spec.kind === 'audio' || spec.kind === '3d') return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters, model3dParameters };
+  const hasAudios = draft.assets.some(isAudioAsset);
   if (!spec.maxReferences && draft.assets.some(isImageAsset)) p.mode = 'frames';
-  if (hasVideos && p.mode === 'frames') p.mode = 'reference';
+  if ((hasVideos || hasAudios) && p.mode === 'frames') p.mode = 'reference';
   if (spec.omniType && p.mode === 'reference' && hasVideos) {
     if (!p.omniTaskType || !['reference', 'edit', 'extend', 'auto'].includes(p.omniTaskType)) p.omniTaskType = 'reference';
   } else {
@@ -215,6 +228,10 @@ export function normalizeDraft(draft: Draft, models: Model[] = ALL_MODELS): Draf
   if (p.omniTaskType === 'edit') p.duration = -1;
   if (!spec.autoDuration && p.mode !== 'frames' && p.ratio === 'adaptive') p.ratio = '16:9';
   if (!spec.audio) p.generate_audio = false;
+  const supportedFormats: readonly string[] = spec.outputFormats?.length ? spec.outputFormats : ['mp4'];
+  if (!p.output_format || !supportedFormats.includes(p.output_format)) p.output_format = 'mp4';
+  if (!spec.supportsReturnLastFrame) p.return_last_frame = false;
+  if (!spec.supportsWebSearch) p.web_search = false;
   return { ...draft, model: spec.id, parameters: p, imageParameters, audioParameters, model3dParameters };
 }
 export async function api<T>(path: string, options: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {}): Promise<T> {
@@ -322,9 +339,10 @@ function readAudioMetadata(file: File): Promise<{ duration?: number }> {
   });
 }
 
-// 校验本地音频文件（WAV / MP3）的格式、体积与时长。
+// 校验本地音频文件（WAV / MP3）的格式、体积与时长（同时兼容 Seed Audio 与 Seedance 视频参考音频）。
 export async function validateAudioFile(file: File, model: Model, existingAudios: Asset[] = [], taskType: AudioTaskType = 'generate'): Promise<{ file: File; mime: 'audio/wav' | 'audio/mpeg'; duration?: number }> {
-  if (model.kind !== 'audio') throw new Error(`${model.name} 不支持音频上传。`);
+  const isVideoRefAudio = model.kind === 'video' && (model.maxAudioReferences || 0) > 0;
+  if (model.kind !== 'audio' && !isVideoRefAudio) throw new Error(`${model.name} 不支持参考音频上传。`);
   const lower = file.name.toLowerCase();
   const mime: 'audio/wav' | 'audio/mpeg' | null =
     file.type === 'audio/wav' || file.type === 'audio/x-wav' || file.type === 'audio/wave' || lower.endsWith('.wav')
@@ -333,18 +351,18 @@ export async function validateAudioFile(file: File, model: Model, existingAudios
         ? 'audio/mpeg'
         : null;
   if (!mime) throw new Error('音频素材仅支持 WAV 或 MP3 格式。');
-  const maxSizeMB = taskType === 'separate' ? (model.maxSeparateAudioSizeMB || 90) : (model.maxAudioSizeMB || 15);
-  if (file.size > maxSizeMB * 1024 * 1024) throw new Error(`${file.name} 超过${taskType === 'separate' ? '音频分轨' : '参考音频'}单文件 ${maxSizeMB}MB 的限制。`);
+  const maxSizeMB = model.kind === 'audio' && taskType === 'separate' ? (model.maxSeparateAudioSizeMB || 90) : (model.maxAudioSizeMB || 15);
+  if (file.size > maxSizeMB * 1024 * 1024) throw new Error(`${file.name} 超过${model.kind === 'audio' && taskType === 'separate' ? '音频分轨' : '参考音频'}单文件 ${maxSizeMB}MB 的限制。`);
   const meta = await readAudioMetadata(file);
   if (typeof meta.duration === 'number') {
     const minDur = model.minAudioDuration || 2;
-    const maxDur = taskType === 'separate' ? (model.maxSeparateAudioDuration || 360) : (model.maxAudioDuration || 30);
+    const maxDur = model.kind === 'audio' && taskType === 'separate' ? (model.maxSeparateAudioDuration || 360) : (model.maxAudioDuration || 30);
     if (meta.duration < minDur || meta.duration > maxDur) {
-      throw new Error(`${file.name}（${meta.duration.toFixed(1)} 秒）不满足单段 ${minDur}–${maxDur} 秒的时长要求。`);
+      throw new Error(`${file.name}（${meta.duration.toFixed(1)} 秒）不满足 ${model.name} 单段 ${minDur}–${maxDur} 秒的时长要求。`);
     }
-    if (taskType === 'generate') {
+    if (isVideoRefAudio || taskType === 'generate') {
       const existingDuration = existingAudios.reduce((sum, item) => sum + (item.duration || 0), 0);
-      const maxTotal = model.maxTotalAudioDuration || 180;
+      const maxTotal = model.maxTotalAudioDuration || (isVideoRefAudio ? maxDur : 180);
       if (existingDuration + meta.duration > maxTotal + 0.2) {
         throw new Error(`${model.name} 参考音频总时长不能超过 ${maxTotal} 秒。`);
       }

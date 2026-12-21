@@ -5,27 +5,35 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixture, png, request, waitForState } from './helpers.mjs';
 import { validateGeneration, MODEL } from '../server/app.mjs';
-import { MODELS } from '../public/models.js';
+import { MODELS, getModel } from '../public/models.js';
 
 const input = (prompt = '雾中的山谷', extra = {}) => ({ requestId: randomUUID(), prompt, ...extra });
 
 test('Flash validation: 4–30 seconds, 480/720p, references and automatic frame ratio', () => {
+  const flash = getModel('doubao-seedance-2-5-flash-261115');
   const uploads = Array.from({ length: 11 }, (_, i) => ({ id: String(i), size: 1024 }));
-  const result = validateGeneration({ ...input(), parameters: { mode: 'frames', ratio: '16:9', duration: 30 }, assetIds: ['0', '1'] }, uploads);
+  const result = validateGeneration({ ...input(), parameters: { mode: 'frames', ratio: '16:9', duration: 30 }, assetIds: ['0', '1'] }, uploads, flash);
   assert.equal(result.parameters.ratio, 'adaptive');
-  assert.throws(() => validateGeneration({ ...input(), parameters: { resolution: '1080p' } }, uploads), /仅支持/);
-  assert.throws(() => validateGeneration({ ...input(), parameters: { duration: 31 } }, uploads), /时长/);
-  assert.throws(() => validateGeneration({ ...input(), parameters: { duration: '5' } }, uploads), /时长/);
-  assert.throws(() => validateGeneration({ ...input(), parameters: { mode: 'frames' } }, uploads), /需要/);
-  assert.throws(() => validateGeneration({ ...input(), assetIds: uploads.map(a => a.id) }, uploads), /最多/);
-  assert.throws(() => validateGeneration({ ...input(), assetIds: ['missing'] }, uploads), /不存在/);
-  assert.throws(() => validateGeneration({ ...input(), assetIds: ['big'] }, [{ id: 'big', size: 49 * 1024 * 1024 }]), /64MB/);
-  assert.equal(validateGeneration(input(), uploads).parameters.generate_audio, true);
+  assert.throws(() => validateGeneration({ ...input(), parameters: { resolution: '1080p' } }, uploads, flash), /仅支持/);
+  assert.throws(() => validateGeneration({ ...input(), parameters: { duration: 31 } }, uploads, flash), /时长/);
+  assert.throws(() => validateGeneration({ ...input(), parameters: { duration: '5' } }, uploads, flash), /时长/);
+  assert.throws(() => validateGeneration({ ...input(), parameters: { mode: 'frames' } }, uploads, flash), /需要/);
+  assert.throws(() => validateGeneration({ ...input(), assetIds: uploads.map(a => a.id) }, uploads, flash), /最多/);
+  assert.throws(() => validateGeneration({ ...input(), assetIds: ['missing'] }, uploads, flash), /不存在/);
+  assert.throws(() => validateGeneration({ ...input(), assetIds: ['big'] }, [{ id: 'big', size: 49 * 1024 * 1024 }], flash), /64MB/);
+  assert.equal(validateGeneration(input(), uploads, flash).parameters.generate_audio, true);
 });
 
-test('model limits distinguish 2.5, 2.0, and legacy models', () => {
+test('model limits distinguish 2.6, 2.5, 2.0, and legacy models', () => {
   const uploads = Array.from({ length: 30 }, (_, i) => ({ id: String(i), size: 1024 }));
-  const full = MODELS[1], second = MODELS[2], legacy = MODELS[5], legacyFast = MODELS[6];
+  const v26 = getModel('doubao-seedance-2-6-261215');
+  const full = getModel('doubao-seedance-2-5-260628');
+  const second = getModel('doubao-seedance-2-0-260128');
+  const legacy = getModel('doubao-seedance-1-0-pro-250528');
+  const legacyFast = getModel('doubao-seedance-1-0-pro-fast-251015');
+  assert.equal(MODEL, 'doubao-seedance-2-6-261215');
+  assert.throws(() => validateGeneration({ ...input(), parameters: { resolution: '480p' } }, uploads, v26), /仅支持/);
+  assert.equal(validateGeneration({ ...input(), assetIds: uploads.map(a => a.id), parameters: { duration: 30, resolution: '4k' } }, uploads, v26).assets.length, 30);
   const highRes = validateGeneration({ ...input(), assetIds: uploads.map(a => a.id), parameters: { duration: 30, resolution: '4k' } }, uploads, full);
   assert.equal(highRes.assets.length, 30);
   assert.throws(() => validateGeneration({ ...input(), parameters: { duration: 30 } }, uploads, second), /4–15/);
@@ -40,12 +48,14 @@ test('model limits distinguish 2.5, 2.0, and legacy models', () => {
 
 test('each generation uses its selected model and strips unsupported legacy fields', async t => {
   const f = await fixture(); t.after(() => f.close());
-  const first = await request(f.base, '/api/generations', input('高质量创作', { model: MODELS[1].id, parameters: { resolution: '4k', duration: 30 } }));
+  const full = getModel('doubao-seedance-2-5-260628');
+  const legacy = getModel('doubao-seedance-1-0-pro-250528');
+  const first = await request(f.base, '/api/generations', input('高质量创作', { model: full.id, parameters: { resolution: '4k', duration: 30 } }));
   await waitForState(f, s => s.conversations[0]?.runs[0]?.result?.localUrl);
-  await request(f.base, '/api/generations', input('经典创作', { conversationId: first.data.conversationId, model: MODELS[5].id, parameters: { resolution: '1080p', duration: 2, generate_audio: true } }));
+  await request(f.base, '/api/generations', input('经典创作', { conversationId: first.data.conversationId, model: legacy.id, parameters: { resolution: '1080p', duration: 2, generate_audio: true } }));
   const final = await waitForState(f, s => s.conversations[0]?.runs[1]?.result?.localUrl);
-  assert.equal(f.calls[0].body.model, MODELS[1].id);
-  assert.equal(f.calls[1].body.model, MODELS[5].id);
+  assert.equal(f.calls[0].body.model, full.id);
+  assert.equal(f.calls[1].body.model, legacy.id);
   assert.equal(f.calls[1].body.generate_audio, undefined);
   assert.equal(f.calls[1].body.omni_reference_task_type, undefined);
   assert.equal(final.conversations[0].runs[1].modelName, 'Seedance 1.0 Pro');
@@ -54,7 +64,8 @@ test('each generation uses its selected model and strips unsupported legacy fiel
 
 test('custom endpoints apply the selected underlying model capabilities', async t => {
   const f = await fixture(); t.after(() => f.close());
-  const config = await request(f.base, '/api/settings', { model: 'ep-test-custom', modelProfile: MODELS[2].id }, 'PUT');
+  const second = getModel('doubao-seedance-2-0-260128');
+  const config = await request(f.base, '/api/settings', { model: 'ep-test-custom', modelProfile: second.id }, 'PUT');
   assert.equal(config.data.models.at(-1).maxDuration, 15);
   assert.equal((await request(f.base, '/api/generations', input('不支持30秒', { model: 'ep-test-custom', parameters: { duration: 30 } }))).status, 400);
   await request(f.base, '/api/generations', input('接入点生成', { model: 'ep-test-custom', parameters: { resolution: '4k' } }));
@@ -65,7 +76,7 @@ test('custom endpoints apply the selected underlying model capabilities', async 
 
 test('text → task → polling → local video; correct API payload, idempotency, range and restart', async t => {
   const f = await fixture(); t.after(() => f.close());
-  const submission = input('海浪拍打岩石', { parameters: { duration: 11, ratio: '9:16', resolution: '480p', generate_audio: false, watermark: true } });
+  const submission = input('海浪拍打岩石', { parameters: { duration: 11, ratio: '9:16', resolution: '1080p', generate_audio: false, watermark: true } });
   const created = await request(f.base, '/api/generations', submission);
   assert.equal(created.status, 202);
   const duplicate = await request(f.base, '/api/generations', submission);
@@ -79,7 +90,7 @@ test('text → task → polling → local video; correct API payload, idempotenc
   assert.equal(payload.generate_audio, false);
   assert.equal(payload.watermark, true);
   assert.equal(payload.ratio, '9:16');
-  assert.equal(payload.resolution, '480p');
+  assert.equal(payload.resolution, '1080p');
   assert.equal(f.calls[0].authorization, 'Bearer test-key-not-real');
   const localUrl = state.conversations[0].runs[0].result.localUrl;
   const media = await fetch(`${f.base}${localUrl}`, { headers: { Range: 'bytes=5-9' } });

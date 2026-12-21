@@ -6,7 +6,7 @@ import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixture, listen, png, request, waitForState } from './helpers.mjs';
-import { MODELS, DEFAULT_IMAGE_MODEL } from '../public/models.js';
+import { DEFAULT_IMAGE_MODEL, getModel } from '../public/models.js';
 import { validateGeneration } from '../server/app.mjs';
 import { resolveTosAccessUrl, signTosPresignedGetUrl, signTosRequestHeaders } from '../server/tos.mjs';
 import { resolveCosAccessUrl, signCosAuthorization, signCosPresignedGetUrl } from '../server/cos.mjs';
@@ -258,9 +258,9 @@ test('validateGeneration 按模型精确校验参考视频数量、大小、时�
     remoteUrl: `https://demo.tos-cn-beijing.volces.com/${id}.mp4`,
     ...overrides,
   });
-  const flash = MODELS[0];     // 2.5 Flash: 最多 5 段, 200MB, 2-30s, 总时长 30s
-  const seedance20 = MODELS[2]; // 2.0: 最多 3 段, 50MB, 2-15s, 总时长 15s
-  const legacy = MODELS[5];     // 1.0 Pro: 不支持参考视频
+  const flash = getModel('doubao-seedance-2-5-flash-261115'); // 2.5 Flash: 最多 5 段, 200MB, 2-30s, 总时长 30s
+  const seedance20 = getModel('doubao-seedance-2-0-260128');   // 2.0: 最多 3 段, 50MB, 2-15s, 总时长 15s
+  const legacy = getModel('doubao-seedance-1-0-pro-250528');    // 1.0 Pro: 不支持参考视频
 
   // 1.0 系列拒绝参考视频
   assert.throws(() => validateGeneration({ prompt: '测试', assetIds: ['v1'] }, [makeVideo('v1')], legacy), /不支持参考视频/);

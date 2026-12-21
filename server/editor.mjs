@@ -1328,10 +1328,15 @@ export async function createEditorService({
       }
       assert(run.result.localUrl, '视频尚未保存到本机，请先等待保存完成或点击「重新保存」。', 409);
       sourceType = 'run-video';
-      filename = `${run.id}.mp4`;
+      const localName = typeof run.result.filename === 'string' && run.result.filename
+        ? run.result.filename
+        : (typeof run.result.localUrl === 'string' && run.result.localUrl.startsWith('/media/videos/')
+          ? run.result.localUrl.slice('/media/videos/'.length)
+          : `${run.id}.mp4`);
+      filename = localName;
       url = `/media/videos/${filename}`;
       sourcePath = join(dataDir, 'videos', filename);
-      name = `${(run.prompt || '创作视频').slice(0, 24)}.mp4`;
+      name = `${(run.prompt || '创作视频').slice(0, 24)}.${extname(filename).slice(1) || 'mp4'}`;
     }
 
     let fileStat;

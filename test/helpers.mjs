@@ -130,10 +130,16 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     return task.count < 2 ? 'queued' : task.count < 4 ? 'running' : task.prompt.includes('[fail]') ? 'failed' : 'succeeded';
   };
   const upstream = http.createServer(async (req, res) => {
-    if (req.url === '/fixture.mp4') {
+    if (req.url === '/fixture.mp4' || req.url === '/fixture.mov') {
       if (expiredVideoUrl) { res.writeHead(403); res.end('Expired'); return; }
-      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(); return; }
-      mediaDownloads++; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': video.length }); res.end(video); return;
+      const mime = req.url === '/fixture.mov' ? 'video/quicktime' : 'video/mp4';
+      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': mime, 'Content-Length': video.length }); res.end(); return; }
+      mediaDownloads++; res.writeHead(200, { 'Content-Type': mime, 'Content-Length': video.length }); res.end(video); return;
+    }
+    if (req.url === '/fixture-last-frame.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': image.length });
+      res.end(image);
+      return;
     }
     if (req.url === '/fixture.png') { imageDownloads++; res.writeHead(brokenImageDownload ? 503 : 200, { 'Content-Type': 'image/png' }); res.end(brokenImageDownload ? 'temporarily unavailable' : image); return; }
     if (req.url?.startsWith('/fixture-audio') || req.url === '/fixture.wav') {
@@ -314,7 +320,28 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
       }));
       return;
     }
-    res.end(JSON.stringify({ id, status, ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：内容生成失败' } } : {}), ...(status === 'succeeded' ? { content: { video_url: `${url}/fixture.mp4` }, duration: task.body.duration === -1 ? 7 : task.body.duration, ratio: task.body.ratio === 'adaptive' ? '1:1' : task.body.ratio, resolution: task.body.resolution, usage: { total_tokens: 12345 } } : {}) }));
+    const outputFormat = task.body.output_format === 'mov' ? 'mov' : 'mp4';
+    const hasWebSearch = Array.isArray(task.body.tools) && task.body.tools.some(t => t?.type === 'web_search');
+    res.end(JSON.stringify({
+      id,
+      status,
+      ...(status === 'failed' ? { error: { code: 'GenerationFailed', message: '测试：内容生成失败' } } : {}),
+      ...(status === 'succeeded' ? {
+        content: {
+          video_url: `${url}/fixture.${outputFormat}`,
+          ...(task.body.return_last_frame ? { last_frame_url: `${url}/fixture-last-frame.png` } : {}),
+        },
+        output_format: outputFormat,
+        duration: task.body.duration === -1 ? 7 : task.body.duration,
+        ratio: task.body.ratio === 'adaptive' ? '1:1' : task.body.ratio,
+        resolution: task.body.resolution,
+        ...(hasWebSearch ? { tools: [{ type: 'web_search' }] } : {}),
+        usage: {
+          total_tokens: 12345,
+          ...(hasWebSearch ? { tool_usage: { web_search: 2 } } : {}),
+        },
+      } : {}),
+    }));
   });
   url = await listen(upstream);
   let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, audioTimeout, veBin });

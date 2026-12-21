@@ -95,7 +95,15 @@ export function useStudio() {
       if (assets.some(asset => !assetFitsModel(asset, spec, audioTaskType))) return '部分参考素材的规格（尺寸、大小或时长）不符合 Seed Audio 1.5 当前任务限制，请先移除。';
       return null;
     }
-    if (audios.length > 0 || voices.length > 0) return `${spec.name} 不支持音频或音色素材，请先移除音频/音色。`;
+    if (voices.length > 0) return `${spec.name} 不支持预置或注册音色素材，请先移除音色。`;
+    if (audios.length > 0) {
+      if (spec.kind !== 'video' || !(spec.maxAudioReferences > 0)) return `${spec.name} 不支持参考音频，请先移除参考音频。`;
+      if (mode === 'frames') return '首尾帧模式不支持参考音频，请先移除参考音频。';
+      const maxAudios = audioAssetLimit(spec, 'generate', mode);
+      if (audios.length > maxAudios) return `${spec.name} 最多支持 ${maxAudios} 段参考音频，请先移除多余音频。`;
+      const totalAudioDur = audios.reduce((sum, item) => sum + (item.duration || 0), 0);
+      if (totalAudioDur > (spec.maxTotalAudioDuration || 30) + 0.2) return `${spec.name} 参考音频总时长不能超过 ${spec.maxTotalAudioDuration || 30} 秒，请先移除部分音频。`;
+    }
     if (images.length > assetLimit(spec, mode)) return `${spec.name} 在此模式下最多支持 ${assetLimit(spec, mode)} 张图片，请先移除多余图片。`;
     if (videos.length > 0) {
       if (spec.kind !== 'video' || !(spec.maxVideoReferences > 0)) return `${spec.name} 不支持参考视频，请先移除参考视频。`;
@@ -156,12 +164,13 @@ export function useStudio() {
     const selected = [...files];
     if (!selected.length) return;
     const currentSpec = snapshotRef.current.config.models.find(m => m.id === draftRef.current.model) || MODELS[0];
-    if (currentSpec.kind !== 'audio') {
-      toast.error('请先切换到「音频生成」模式后再上传音频素材。');
+    const supportsVideoAudio = currentSpec.kind === 'video' && (currentSpec.maxAudioReferences || 0) > 0;
+    if (currentSpec.kind !== 'audio' && !supportsVideoAudio) {
+      toast.error(`${currentSpec.name} 不支持参考音频，请切换到 Seedance 2.6 / 2.5 / 2.0 或「音频生成」模式。`);
       return;
     }
     const taskType = draftRef.current.audioParameters.taskType;
-    if (taskType === 'dubbing') {
+    if (currentSpec.kind === 'audio' && taskType === 'dubbing') {
       toast.error('视频翻配任务仅支持上传视频，请切换到「文生 / 参考」或「音频分轨」模式。');
       return;
     }
@@ -171,19 +180,27 @@ export function useStudio() {
     uploadQueue.current = uploadQueue.current.then(async () => {
       let added = 0;
       for (const file of selected) {
-        const current = destination === activeRef.current ? draftRef.current : readDraft(destination);
+        let current = destination === activeRef.current ? draftRef.current : readDraft(destination);
         const models = snapshotRef.current.config.models;
         const spec = models.find(m => m.id === current.model) || MODELS[0];
         const curTask = current.audioParameters.taskType;
-        if (spec.kind !== 'audio' || curTask === 'dubbing') {
+        const isVideoAudio = spec.kind === 'video' && (spec.maxAudioReferences || 0) > 0;
+        if ((spec.kind !== 'audio' || curTask === 'dubbing') && !isVideoAudio) {
           toast.error('当前模式不支持上传音频素材。');
           break;
         }
+        if (isVideoAudio && current.parameters.mode === 'frames') {
+          if (current.assets.some(isImageAsset)) {
+            toast.error('首尾帧模式不支持参考音频，请先切换到多模态参考模式。');
+            break;
+          }
+          current = normalizeDraft({ ...current, parameters: { ...current.parameters, mode: 'reference' } }, models);
+        }
         const existingAudios = current.assets.filter(isAudioAsset);
-        const existingAudioSlots = current.assets.filter(a => isAudioAsset(a) || isVoiceAsset(a)).length;
-        const limit = audioAssetLimit(spec, curTask);
+        const existingAudioSlots = isVideoAudio ? existingAudios.length : current.assets.filter(a => isAudioAsset(a) || isVoiceAsset(a)).length;
+        const limit = audioAssetLimit(spec, curTask, current.parameters.mode);
         if (existingAudioSlots >= limit) {
-          toast.error(curTask === 'separate' ? '音频分轨最多只能输入 1 段音频。' : `${spec.name} 最多支持 ${limit} 段参考音频（含音色）。`);
+          toast.error(spec.kind === 'audio' && curTask === 'separate' ? '音频分轨最多只能输入 1 段音频。' : `${spec.name} 最多支持 ${limit} 段参考音频${spec.kind === 'audio' ? '（含音色）' : ''}。`);
           break;
         }
         try {
@@ -197,12 +214,15 @@ export function useStudio() {
           const latest = destination === activeRef.current ? draftRef.current : readDraft(destination);
           const latestModel = snapshotRef.current.config.models.find(m => m.id === latest.model) || MODELS[0];
           const latestTask = latest.audioParameters.taskType;
-          const latestSlots = latest.assets.filter(a => isAudioAsset(a) || isVoiceAsset(a)).length;
-          if (latestModel.kind !== 'audio' || latestSlots >= audioAssetLimit(latestModel, latestTask) || !assetFitsModel(asset, latestModel, latestTask)) {
+          const latestMode = latestModel.kind === 'video' && latest.parameters.mode === 'frames' && !latest.assets.length ? 'reference' : latest.parameters.mode;
+          const latestSlots = latestModel.kind === 'video'
+            ? latest.assets.filter(isAudioAsset).length
+            : latest.assets.filter(a => isAudioAsset(a) || isVoiceAsset(a)).length;
+          if ((latestModel.kind !== 'audio' && !(latestModel.kind === 'video' && (latestModel.maxAudioReferences || 0) > 0)) || latestSlots >= audioAssetLimit(latestModel, latestTask, latestMode) || !assetFitsModel(asset, latestModel, latestTask)) {
             toast.error('模型或任务模式已变化，这段音频不符合当前限制。');
             continue;
           }
-          const next = normalizeDraft({ ...latest, assets: [...latest.assets, asset] }, snapshotRef.current.config.models);
+          const next = normalizeDraft({ ...latest, parameters: { ...latest.parameters, mode: latestMode }, assets: [...latest.assets, asset] }, snapshotRef.current.config.models);
           if (destination === activeRef.current) updateDraft(next);
           else storage.set(draftKey(destination), next);
           added++;
@@ -321,7 +341,7 @@ export function useStudio() {
     const supportsVideo = (currentSpec.kind === 'video' && (currentSpec.maxVideoReferences || 0) > 0)
       || (currentSpec.kind === 'audio' && audioTask !== 'separate');
     if (!supportsVideo) {
-      toast.error(currentSpec.kind === 'audio' ? '音频分轨不支持上传视频，请切换到「文生 / 参考」或「视频翻配」。' : `${currentSpec.name} 不支持参考视频，请切换到 Seedance 2.0 / 2.5 或 Seed Audio 1.5 模型。`);
+      toast.error(currentSpec.kind === 'audio' ? '音频分轨不支持上传视频，请切换到「文生 / 参考」或「视频翻配」。' : `${currentSpec.name} 不支持参考视频，请切换到 Seedance 2.6 / 2.5 / 2.0 或 Seed Audio 1.5 模型。`);
       return;
     }
     const objectStorage = snapshotRef.current.config.storage;
@@ -467,8 +487,12 @@ export function useStudio() {
         if (current.assets.length < (spec.minImages || 1)) { toast.error(`${spec.name} 仅支持图生 3D，请先添加 ${spec.maxReferences > 1 ? `1–${spec.maxReferences}` : '1'} 张参考图片。`); return; }
       }
     } else {
-      if (!rawPrompt && !current.assets.length) { toast.error('写下一点想法，或添加一张参考图。'); return; }
+      if (!rawPrompt && !current.assets.length) { toast.error('写下一点想法，或添加一张参考素材。'); return; }
       if (current.parameters.mode === 'frames' && !current.assets.length) { toast.error('首尾帧模式需要至少一张首帧图片。'); return; }
+      if (spec?.kind === 'video' && !spec.audioOnlyReference && current.assets.some(isAudioAsset) && !current.assets.some(isImageAsset) && !current.assets.some(isVideoAsset)) {
+        toast.error(`${spec.name} 不支持单独输入参考音频，请至少添加 1 张参考图片或 1 段参考视频。`);
+        return;
+      }
     }
     const destination = activeRef.current;
     const originalDraft = JSON.stringify(current);
@@ -864,6 +888,31 @@ export function useStudio() {
       toast.error(msg);
     }
   }
+  async function useLastFrameAsFirstFrame(run: VideoRun) {
+    const destination = activeRef.current;
+    try {
+      const asset = await api<Asset>(`/api/tasks/${run.id}/reference`, { method: 'POST', body: { kind: 'last_frame' } });
+      if (activeRef.current !== destination) return;
+      const models = snapshotRef.current.config.models;
+      const current = draftRef.current;
+      const currentSpec = models.find(m => m.id === current.model);
+      const runSpec = models.find(m => m.id === run.model);
+      const targetSpec = (currentSpec?.kind === 'video' ? currentSpec : runSpec?.kind === 'video' ? runSpec : models.find(m => m.kind === 'video')) || MODELS[0];
+      updateDraft(normalizeDraft({
+        ...current,
+        model: targetSpec.id,
+        prompt: '',
+        assets: [asset],
+        parameters: { ...current.parameters, mode: 'frames' },
+      }, models));
+      storage.set('selected-model', targetSpec.id);
+      storage.set('selected-video-model', targetSpec.id);
+      toast.success('已将尾帧载入为首帧，输入下一段剧情即可续接视频。');
+      requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }
   function applyConfig(config: Config) {
     const next = { ...snapshotRef.current, config };
     snapshotRef.current = next;
@@ -938,7 +987,7 @@ export function useStudio() {
   }
   const conversation = snapshot.conversations.find(c => c.id === activeId);
   const model = snapshot.config.models.find(m => m.id === draft.model) || MODELS[0];
-  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, uploadingAudios, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, changeAudioTaskType, uploadFiles, uploadVideos, uploadAudios, addVoiceAsset, registerVoice, deleteVoice, uploadSubtitle, generate, reuse, editImage, referenceImage, sendImageTo3d, addSnapshotToDraft, addHistoryImages, referenceVideo, referenceAudio, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
+  return { snapshot, activeId, conversation, draft, model, online, loaded, submitting, uploading, uploadingVideos, uploadingAudios, settingsOpen, setSettingsOpen, updateDraft, selectConversation, changeModel, changeKind, changeMode, changeAudioTaskType, uploadFiles, uploadVideos, uploadAudios, addVoiceAsset, registerVoice, deleteVoice, uploadSubtitle, generate, reuse, editImage, referenceImage, sendImageTo3d, addSnapshotToDraft, addHistoryImages, referenceVideo, referenceAudio, useLastFrameAsFirstFrame, applyConfig, rename, remove, clearAll, createFolder, renameFolder, removeFolder, moveConversation };
 }
 
 export type Studio = ReturnType<typeof useStudio>;

@@ -30,7 +30,19 @@ export type Asset = {
   uploadedAt?: string;
 };
 export type OmniTaskType = 'reference' | 'edit' | 'extend' | 'auto';
-export type Parameters = { mode: 'reference' | 'frames'; omniTaskType?: OmniTaskType; ratio: string; resolution: string; duration: number; generate_audio: boolean; watermark: boolean };
+export type VideoOutputFormat = 'mp4' | 'mov';
+export type Parameters = {
+  mode: 'reference' | 'frames';
+  omniTaskType?: OmniTaskType;
+  ratio: string;
+  resolution: string;
+  duration: number;
+  generate_audio: boolean;
+  watermark: boolean;
+  output_format?: VideoOutputFormat;
+  return_last_frame?: boolean;
+  web_search?: boolean;
+};
 export type ImageParameters = { ratio: string; resolution: string; output_format: 'png' | 'jpeg'; background: 'auto' | 'transparent' | 'opaque'; watermark: boolean };
 export type AudioTaskType = 'generate' | 'separate' | 'dubbing';
 export type AudioOutputFormat = 'wav' | 'mp3' | 'pcm' | 'ogg_opus';
@@ -87,8 +99,20 @@ type RunBase<P> = {
   error?: { code: string; message: string }; pollError?: string;
   cancelMode?: CancelMode; cancelMessage?: string;
 };
-type ResultBase = { remoteUrl: string; localUrl?: string; cacheStatus: string; cacheError?: string; usage?: { total_tokens: number; generated_images?: number } };
-export type VideoRun = RunBase<Parameters> & { kind?: 'video'; result?: ResultBase & { resolution?: string; ratio?: string; duration?: number } };
+type ResultBase = { remoteUrl: string; localUrl?: string; cacheStatus: string; cacheError?: string; usage?: { total_tokens: number; generated_images?: number; tool_usage?: { web_search?: number } } };
+export type VideoRun = RunBase<Parameters> & {
+  kind?: 'video';
+  result?: ResultBase & {
+    filename?: string;
+    output_format?: VideoOutputFormat;
+    resolution?: string;
+    ratio?: string;
+    duration?: number;
+    lastFrameRemoteUrl?: string;
+    lastFrameLocalUrl?: string;
+    lastFrameFilename?: string;
+  };
+};
 export type ImageRun = RunBase<ImageParameters> & { kind: 'image'; result?: ResultBase & { size?: string; output_format: 'png' | 'jpeg'; background?: string; width?: number; height?: number; filename?: string } };
 export type AudioTrackType = 'speaker' | 'sfx' | 'bgm' | 'composite';
 export type AudioTrackResult = {

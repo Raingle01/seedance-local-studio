@@ -308,11 +308,12 @@ export function Composer({ studio }: { studio: Studio }) {
   const audioSlotCount = audioCount + voiceCount;
   const limit = assetLimit(model, p.mode);
   const videoLimit = videoAssetLimit(model, p.mode, ap.taskType);
-  const audioLimit = audioAssetLimit(model, ap.taskType);
+  const audioLimit = audioAssetLimit(model, ap.taskType, p.mode);
   const supportsRefVideo = (videoMode && (model.maxVideoReferences || 0) > 0) || (audioMode && ap.taskType !== 'separate');
   const supportsRefImage = imageMode || videoMode || model3dMode;
-  const supportsRefAudio = audioMode && ap.taskType !== 'dubbing';
+  const supportsRefAudio = (audioMode && ap.taskType !== 'dubbing') || (videoMode && (model.maxAudioReferences || 0) > 0);
   const supportsVoice = audioMode && ap.taskType === 'generate';
+  const hasVideoExtraOptions = videoMode && (p.output_format === 'mov' || Boolean(p.return_last_frame) || Boolean(p.web_search) || p.watermark);
   const model3dAcceptsText = model3dMode && model.supportsTextPrompt;
   const [viewMaskDraft, setViewMaskDraft] = useState<string>(() => m3p.multi_images_bit || '');
   useEffect(() => {
@@ -437,11 +438,15 @@ export function Composer({ studio }: { studio: Studio }) {
             : '支持文生音频、参考音频/音色与参考视频配音 · 单次最长 6 分钟 · 需包含具体台词'
       : frames
         ? `${model.frameImages === 1 ? '添加一张首帧图片' : '图片 1 为首帧，图片 2 为尾帧'}${model.forceAdaptiveFrames ? ' · 自动比例' : ''}`
-        : videoCount > 0
-          ? imageCount > 0 ? '用“视频1”“图片1”在提示词中引用素材 · 参考视频通过对象存储链接提交' : '用“视频1”在提示词中引用参考视频 · 点击卡片链接图标可复制访问地址'
+        : (videoCount > 0 || audioCount > 0)
+          ? [
+            imageCount > 0 ? '@图片1' : '',
+            videoCount > 0 ? '@视频1' : '',
+            audioCount > 0 ? '@音频1' : '',
+          ].filter(Boolean).join(' / ') + ' 可在提示词中引用对应素材' + (videoCount > 0 ? ' · 参考视频通过对象存储链接提交' : ' · 音频以本地直传提交')
           : imageCount > 0
             ? '用“图片1”“图片2”在提示词中引用素材'
-            : `${model.minDuration}–${model.maxDuration} 秒 · ${model.resolutions.join(' / ')}`;
+            : `${model.minDuration}–${model.maxDuration} 秒 · ${model.resolutions.map(r => r === '4k' ? '4K' : r).join(' / ')}`;
 
   let imageSeq = 0;
   let videoSeq = 0;
@@ -472,14 +477,16 @@ export function Composer({ studio }: { studio: Studio }) {
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button type="button" variant="outline" size="sm" id="add-audios" className="h-7 gap-1.5 border-border bg-secondary/40 px-2 text-[10px] shadow-none [&_svg]:size-3.5" onClick={() => audioInput.current?.click()}>
-                  <Music />{ap.taskType === 'separate' ? '添加待分轨音频' : '添加参考音频'}
-                  {audioCount ? <span className="ml-0.5 text-primary">{ap.taskType === 'separate' ? `${audioCount}/1` : `${audioSlotCount}/${audioLimit}`}</span> : null}
+                  <Music />{audioMode && ap.taskType === 'separate' ? '添加待分轨音频' : '添加参考音频'}
+                  {audioCount ? <span className="ml-0.5 text-primary">{audioMode && ap.taskType === 'separate' ? `${audioCount}/1` : `${videoMode ? audioCount : audioSlotCount}/${audioLimit || (videoMode ? model.maxAudioReferences : 6)}`}</span> : null}
                 </Button>
               </TooltipTrigger>
               <TooltipContent className="max-w-72 text-xs">
-                {ap.taskType === 'separate'
+                {audioMode && ap.taskType === 'separate'
                   ? '支持 WAV / MP3，单段 2–360 秒、≤ 90MB（大文件建议配置对象存储）。'
-                  : '支持 WAV / MP3，单段 2–30 秒、≤ 15MB，音频与音色合计最多 6 段（总时长 ≤ 180 秒）。'}
+                  : videoMode
+                    ? `支持 WAV / MP3，单段 ${model.minAudioDuration}–${model.maxAudioDuration} 秒、≤ ${model.maxAudioSizeMB}MB，最多 ${model.maxAudioReferences} 段（总时长 ≤ ${model.maxTotalAudioDuration} 秒）${model.audioOnlyReference ? '，支持仅参考音频生成' : '，需搭配参考图或参考视频'}。`
+                    : '支持 WAV / MP3，单段 2–30 秒、≤ 15MB，音频与音色合计最多 6 段（总时长 ≤ 180 秒）。'}
               </TooltipContent>
             </Tooltip>
           ) : null}
@@ -533,7 +540,7 @@ export function Composer({ studio }: { studio: Studio }) {
               </div>;
             }
             if (isAudioAsset(asset)) {
-              const label = audioMode && ap.taskType === 'separate' ? '待分轨音频' : `@音频 ${++audioSeq}`;
+              const label = audioMode ? (ap.taskType === 'separate' ? '待分轨音频' : `@音频 ${++audioSeq}`) : `音频 ${++audioSeq}`;
               const playing = playingAssetId === asset.id;
               return <div key={`${asset.id}-${i}`} className="relative w-[144px] shrink-0">
                 <div className="flex h-16 flex-col justify-between rounded-md border border-border bg-secondary/50 px-2.5 py-2">
@@ -802,8 +809,8 @@ export function Composer({ studio }: { studio: Studio }) {
                 <Checkbox id="audio-toggle" aria-label="生成同步声音" disabled={!model.audio} checked={p.generate_audio} onCheckedChange={checked => studio.updateDraft(previous => ({ ...previous, parameters: { ...previous.parameters, generate_audio: checked === true } }))} className="size-3.5" />
                 <Label htmlFor="audio-toggle" className="flex cursor-pointer items-center gap-1 whitespace-nowrap text-[10px] font-normal text-muted-foreground"><Volume2 className="hidden size-3.5 lg:block" />声音</Label>
               </div></TooltipTrigger><TooltipContent>{model.audio ? '生成与画面同步的声音' : '此模型仅生成无声视频'}</TooltipContent></Tooltip> : null}
-              <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="icon" id="more-options" aria-label="更多生成设置" className="size-8 shrink-0 text-muted-foreground [&_svg]:size-3.5"><Settings2 /></Button></PopoverTrigger>
-                <PopoverContent side="top" align="end" className="w-64 rounded-lg p-4">
+              <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="icon" id="more-options" aria-label="更多生成设置" className={cn('relative size-8 shrink-0 text-muted-foreground [&_svg]:size-3.5', hasVideoExtraOptions && 'text-foreground')}><Settings2 />{hasVideoExtraOptions ? <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-primary" /> : null}</Button></PopoverTrigger>
+                <PopoverContent side="top" align="end" className="w-72 rounded-lg p-4">
                   <p className="mb-3 text-xs font-medium">{model3dMode ? '模型规格说明' : '生成选项'}</p>
                   {model3dMode ? (
                     <div className="space-y-2 text-[11px] text-muted-foreground">
@@ -815,9 +822,40 @@ export function Composer({ studio }: { studio: Studio }) {
                       <p className="text-[10px] leading-4 text-muted-foreground/80">3D 生成通常需数分钟，产物链接 24 小时有效，完成后将自动保存并解压至本机。</p>
                     </div>
                   ) : <>
-                    <div className="flex items-center justify-between gap-3">
-                      <Label htmlFor="watermark" className="text-xs font-normal">{audioMode ? '添加音频水印' : '添加水印'}</Label>
-                      <Checkbox id="watermark" checked={imageMode ? draft.imageParameters.watermark : audioMode ? ap.watermark : p.watermark} onCheckedChange={checked => studio.updateDraft(previous => imageMode ? { ...previous, imageParameters: { ...previous.imageParameters, watermark: checked === true } } : audioMode ? { ...previous, audioParameters: { ...previous.audioParameters, watermark: checked === true } } : { ...previous, parameters: { ...previous.parameters, watermark: checked === true } })} />
+                    <div className="space-y-3">
+                      {videoMode && model.outputFormats?.length > 1 ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <Label htmlFor="video-output-format" className="text-xs font-normal">输出格式</Label>
+                            <StudioSelect
+                              compact
+                              id="video-output-format"
+                              label="视频输出格式"
+                              value={p.output_format || 'mp4'}
+                              onChange={value => studio.updateDraft(previous => normalizeDraft({ ...previous, parameters: { ...previous.parameters, output_format: value as 'mp4' | 'mov' } }, studio.snapshot.config.models))}
+                              options={[{ value: 'mp4', label: 'MP4 · 通用' }, { value: 'mov', label: 'MOV · 高色准' }]}
+                              className="h-7 border border-border/70 bg-secondary/40 px-2 text-[11px]"
+                            />
+                          </div>
+                          {p.output_format === 'mov' ? <p className="text-[10px] leading-4 text-muted-foreground">MOV 采用 H.264 yuv444p + PCM 高色准编码，适合后期调色/编辑，推荐使用 IINA、VLC 或 MPV 播放。</p> : null}
+                        </div>
+                      ) : null}
+                      {videoMode && model.supportsReturnLastFrame ? (
+                        <div className="flex items-center justify-between gap-3">
+                          <Label htmlFor="return-last-frame" className="cursor-pointer text-xs font-normal">返回尾帧图像（便于续接下段）</Label>
+                          <Checkbox id="return-last-frame" checked={Boolean(p.return_last_frame)} onCheckedChange={checked => studio.updateDraft(previous => normalizeDraft({ ...previous, parameters: { ...previous.parameters, return_last_frame: checked === true } }, studio.snapshot.config.models))} />
+                        </div>
+                      ) : null}
+                      {videoMode && model.supportsWebSearch ? (
+                        <div className="flex items-center justify-between gap-3">
+                          <Label htmlFor="web-search" className="cursor-pointer text-xs font-normal">联网搜索（web_search）</Label>
+                          <Checkbox id="web-search" checked={Boolean(p.web_search)} onCheckedChange={checked => studio.updateDraft(previous => normalizeDraft({ ...previous, parameters: { ...previous.parameters, web_search: checked === true } }, studio.snapshot.config.models))} />
+                        </div>
+                      ) : null}
+                      <div className="flex items-center justify-between gap-3">
+                        <Label htmlFor="watermark" className="cursor-pointer text-xs font-normal">{audioMode ? '添加音频水印' : '添加水印'}</Label>
+                        <Checkbox id="watermark" checked={imageMode ? draft.imageParameters.watermark : audioMode ? ap.watermark : p.watermark} onCheckedChange={checked => studio.updateDraft(previous => imageMode ? { ...previous, imageParameters: { ...previous.imageParameters, watermark: checked === true } } : audioMode ? { ...previous, audioParameters: { ...previous.audioParameters, watermark: checked === true } } : { ...previous, parameters: { ...previous.parameters, watermark: checked === true } })} />
+                      </div>
                     </div>
                     <Separator className="my-4" />
                     <p className="text-[11px] leading-5 text-muted-foreground">{model.description}</p>
@@ -832,7 +870,7 @@ export function Composer({ studio }: { studio: Studio }) {
               : <>{submitLabel}<ArrowUpRight /></>}
           </Button>
         </CardFooter>
-        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95">{audioMode ? <AudioLines className="size-8 text-primary" /> : model3dMode ? <Box className="size-8 text-primary" /> : <ImagePlus className="size-8 text-primary" />}<p className="text-sm">{audioMode ? '放下 WAV / MP3 音频或参考视频' : model3dMode ? '放下参考图，开始生成 3D 资产' : supportsRefVideo ? '放下参考图或参考视频，让灵感有迹可循' : '放下图片，让灵感有迹可循'}</p><p className="text-xs text-muted-foreground">{audioMode ? '自动按文件类型加入当前音频任务' : supportsRefVideo ? `最多 ${limit} 张图片、${videoLimit} 段视频` : `最多 ${limit} 张图片`}</p></div> : null}
+        {dragging ? <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-primary bg-card/95">{audioMode ? <AudioLines className="size-8 text-primary" /> : model3dMode ? <Box className="size-8 text-primary" /> : <ImagePlus className="size-8 text-primary" />}<p className="text-sm">{audioMode ? '放下 WAV / MP3 音频或参考视频' : model3dMode ? '放下参考图，开始生成 3D 资产' : supportsRefVideo ? '放下参考图、参考视频或参考音频，让灵感有迹可循' : '放下图片，让灵感有迹可循'}</p><p className="text-xs text-muted-foreground">{audioMode ? '自动按文件类型加入当前音频任务' : supportsRefVideo ? `最多 ${limit} 张图片、${videoLimit} 段视频${videoMode && model.maxAudioReferences ? `、${model.maxAudioReferences} 段音频` : ''}` : `最多 ${limit} 张图片`}</p></div> : null}
       </Card>
     </form>
     <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2.5 text-[9px] leading-4 text-muted-foreground/75"><span>{hint}</span><span className="shrink-0">{audioMode ? (ap.taskType === 'dubbing' ? '上传或引用视频后点击开始翻配' : 'Enter 发送 · Shift + Enter 换行') : model3dMode && !model3dAcceptsText ? `${pasteShortcut} 粘贴截图 · 拖拽或选择参考图后点击生成` : `${pasteShortcut} 粘贴截图 · Enter 发送 · Shift + Enter 换行`}</span></div>

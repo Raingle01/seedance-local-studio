@@ -23,7 +23,7 @@ npm start
 
 ```dotenv
 ARK_API_KEY=你的真实密钥
-ARK_MODEL=doubao-seedance-2-5-flash-261115
+ARK_MODEL=doubao-seedance-2-6-261215
 PORT=3000
 ```
 
@@ -92,27 +92,30 @@ PORT=3000
 
 ## 模型与参数
 
-依据 2026-11-17 的方舟官方文档配置。是否可调用取决于账户权限和官方服务状态。
+依据 2026-12-21 的方舟官方文档配置。是否可调用取决于账户权限和官方服务状态。
 
-| 模型 | 分辨率 | 时长 | 多图参考 | 音频 |
-| --- | --- | --- | --- | --- |
-| Seedance 2.5 Flash | 480p / 720p | 4–30 秒或自动 | 最多 10 张 | 支持 |
-| Seedance 2.5 | 480p / 720p / 1080p / 4K | 4–30 秒或自动 | 最多 30 张 | 支持 |
-| Seedance 2.0 | 480p / 720p / 1080p / 4K | 4–15 秒或自动 | 最多 9 张 | 支持 |
-| Seedance 2.0 Fast | 480p / 720p | 4–15 秒或自动 | 最多 9 张 | 支持 |
-| Seedance 2.0 Mini | 480p / 720p | 4–15 秒或自动 | 最多 9 张 | 支持 |
-| Seedance 1.0 Pro | 480p / 720p / 1080p | 2–12 秒 | 不支持；可用首帧 / 首尾帧 | 无声 |
-| Seedance 1.0 Pro Fast | 480p / 720p / 1080p | 2–12 秒 | 不支持；可用单首帧 | 无声 |
+| 模型 | Model ID | 分辨率 | 时长 | 全模态参考（图 / 视频 / 音频） | 输出格式 | 同步音频 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Seedance 2.6 | `doubao-seedance-2-6-261215` | 720p / 1080p / 4K | 4–30 秒或自动 | 30 张 / 10 段 / 10 段（支持纯音频参考） | MP4 / MOV | 支持 |
+| Seedance 2.5 Flash | `doubao-seedance-2-5-flash-261115` | 480p / 720p | 4–30 秒或自动 | 10 张 / 5 段 / 5 段（支持纯音频参考） | MP4 / MOV | 支持 |
+| Seedance 2.5 | `doubao-seedance-2-5-260628` | 480p / 720p / 1080p / 4K | 4–30 秒或自动 | 30 张 / 10 段 / 10 段（支持纯音频参考） | MP4 / MOV | 支持 |
+| Seedance 2.0 | `doubao-seedance-2-0-260128` | 480p / 720p / 1080p / 4K | 4–15 秒或自动 | 9 张 / 3 段 / 3 段 | MP4 | 支持 |
+| Seedance 2.0 Fast | `doubao-seedance-2-0-fast-260128` | 480p / 720p | 4–15 秒或自动 | 9 张 / 3 段 / 3 段 | MP4 | 支持 |
+| Seedance 2.0 Mini | `doubao-seedance-2-0-mini-260615` | 480p / 720p | 4–15 秒或自动 | 9 张 / 3 段 / 3 段 | MP4 | 支持 |
+| Seedance 1.0 Pro | `doubao-seedance-1-0-pro-250528` | 480p / 720p / 1080p | 2–12 秒 | 不支持；可用首帧 / 首尾帧 | MP4 | 无声 |
+| Seedance 1.0 Pro Fast | `doubao-seedance-1-0-pro-fast-251015` | 480p / 720p / 1080p | 2–12 秒 | 不支持；可用单首帧 | MP4 | 无声 |
 
 1.0 系列在当前官方列表中标记为「即将下线」，在菜单中也有标识。
 
-切换模型时会自动修正不支持的分辨率和时长；如果已有图片超出新模型的数量限制，会提示先移除图片。2.5 系列首尾帧模式自动固定为 `ratio: adaptive`。1.0 系列请求不会发送不支持的 `generate_audio` 字段。
+切换模型时会自动修正不支持的分辨率、格式和时长（例如从 480p 切换到不支持 480p 的 Seedance 2.6 时自动切回 720p）；如果已有素材超出新模型的数量或时长限制，会提示先移除素材。2.6 与 2.5 系列首尾帧模式自动固定为 `ratio: adaptive`，并在「更多生成设置」中支持切换 **MOV 高色准输出**（H.264 yuv444p + PCM）、**返回尾帧图像**（`return_last_frame`，支持在结果卡片一键「尾帧作首帧」续接下段视频）以及 **联网搜索**（`tools: [{ type: 'web_search' }]`）。1.0 系列请求不会发送不支持的字段。
 
 使用自定义接入点时，在设置的默认模型下拉框选择「自定义接入点…」，填写 `ep-...`，并选择该接入点实际使用的模型。接入点将出现在生成模型菜单里，沿用对应的能力限制。环境变量方式可同时设置 `ARK_MODEL=ep-...` 与 `ARK_MODEL_PROFILE=对应的官方模型ID`。
 
-视频参考图支持 JPG、PNG、WEBP、GIF，单张小于 30MB，宽高分别为 300–6000px，宽高比 0.4–2.5。图片在本机保存，调用 API 时转为 Base64；本地含图片的总请求上限为 64MB。切换创作类型时会校验参考素材尺寸、数量与时长。
+视频参考图支持 JPG、PNG、WEBP、GIF，单张小于 30MB，宽高分别为 300–6000px，宽高比 0.4–2.5。图片在本机保存，调用 API 时转为 Base64；本地含图片与参考音频的总请求上限为 64MB。切换创作类型时会校验参考素材尺寸、数量与时长。
 
-参考视频支持 MP4 / MOV（Seedance 2.5 Flash 最多 5 段、Seedance 2.5 最多 10 段，单段 ≤ 200MB、2–30 秒，总时长 ≤ 30 秒；Seedance 2.0 系列最多 3 段，单段 ≤ 50MB、2–15 秒，总时长 ≤ 15 秒；Seedance 2.5 还支持切换参考生视频 / 视频编辑 / 视频延长 / 自动识别）。由于方舟视频生成接口不支持视频 Base64，上传参考视频前需在「工作台设置」或 `.env` 中配置对象存储——支持 **火山引擎 TOS**（可复用本机 `ve login` 统一登录免填 AK/SK，或手动填写 AK/SK）、**腾讯云 COS**（SecretId / SecretKey）与 **阿里云 OSS**（AccessKey ID / AccessKey Secret），均提供一键测试连接；上传后服务端会自动推送至对象存储并返回访问链接（默认生成兼容私有桶的 24 小时预签名 HTTPS 链接，也可配置自定义公网域名），并在再次创作时自动刷新签名。
+参考音频支持 WAV / MP3（Seedance 2.6 / 2.5 最多 10 段、Seedance 2.5 Flash 最多 5 段，单段 ≤ 15MB、2–30 秒，总时长 ≤ 30 秒，且支持单独参考音频生成；Seedance 2.0 系列最多 3 段，单段 ≤ 15MB、2–15 秒，总时长 ≤ 15 秒，需搭配参考图片或参考视频）。
+
+参考视频支持 MP4 / MOV（Seedance 2.6 / 2.5 最多 10 段、Seedance 2.5 Flash 最多 5 段，单段 ≤ 200MB、2–30 秒，总时长 ≤ 30 秒；Seedance 2.0 系列最多 3 段，单段 ≤ 50MB、2–15 秒，总时长 ≤ 15 秒；Seedance 2.6 与 2.5 还支持切换参考生视频 / 视频编辑 / 视频延长 / 自动识别）。由于方舟视频生成接口不支持视频 Base64，上传参考视频前需在「工作台设置」或 `.env` 中配置对象存储——支持 **火山引擎 TOS**（可复用本机 `ve login` 统一登录免填 AK/SK，或手动填写 AK/SK）、**腾讯云 COS**（SecretId / SecretKey）与 **阿里云 OSS**（AccessKey ID / AccessKey Secret），均提供一键测试连接；上传后服务端会自动推送至对象存储并返回访问链接（默认生成兼容私有桶的 24 小时预签名 HTTPS 链接，也可配置自定义公网域名），并在再次创作时自动刷新签名。
 
 ## 状态同步与本地文件
 
@@ -178,4 +181,4 @@ npm test
 
 本项目采用 [MIT 许可证](LICENSE)。第三方组件的声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。许可证适用于本项目代码，不授予火山方舟模型或 API 服务的使用权限。
 
-官方参考：[Seed Audio 1.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seed-audio-1-5)、[音频生成 API](https://ark.volcengine.com/region:cn-beijing/docs/generate-audio-api)、[Seedream 5.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedream-5-5)、[图片生成 API](https://ark.volcengine.com/region:cn-beijing/docs/image-generation-api)、[Seedance 2.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-5)、[模型列表](https://ark.volcengine.com/region:cn-beijing/docs/model-list)、[创建视频任务](https://ark.volcengine.com/region:cn-beijing/docs/create-video-generation-task-api)、[查询视频任务](https://ark.volcengine.com/region:cn-beijing/docs/get-video-generation-task-api)。
+官方参考：[Seed Audio 1.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seed-audio-1-5)、[音频生成 API](https://ark.volcengine.com/region:cn-beijing/docs/generate-audio-api)、[Seedream 5.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedream-5-5)、[图片生成 API](https://ark.volcengine.com/region:cn-beijing/docs/image-generation-api)、[Seedance 2.6 / 2.5 教程](https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-5-and-2-6)、[模型列表](https://ark.volcengine.com/region:cn-beijing/docs/model-list)、[创建视频任务](https://ark.volcengine.com/region:cn-beijing/docs/create-video-generation-task-api)、[查询视频任务](https://ark.volcengine.com/region:cn-beijing/docs/get-video-generation-task-api)。
