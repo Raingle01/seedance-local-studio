@@ -655,10 +655,13 @@ export function useStudio() {
         toast.error(`${spec.name} 在此模式下最多支持 ${limit} 张图片，请先移除部分图片后再添加。`);
         return;
       }
-      const estimatedBase64 = [...existingImages, asset].reduce((sum, item) => sum + Math.ceil((item.size || 0) / 3) * 4, 0);
-      if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
-        toast.error('参考图片合计体积接近 64MB 请求上限，请先移除部分图片。');
-        return;
+      const storageConfigured = Boolean(snapshotRef.current.config.storage?.configured ?? snapshotRef.current.config.tos?.configured);
+      if (!(spec.kind === 'video' && storageConfigured)) {
+        const estimatedBase64 = [...existingImages, asset].reduce((sum, item) => sum + Math.ceil((item.size || 0) / 3) * 4, 0);
+        if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
+          toast.error('参考图片合计体积接近 64MB 请求上限，请先移除部分图片。');
+          return;
+        }
       }
       const next = normalizeDraft({ ...current, assets: [...current.assets, asset] }, models);
       updateDraft(next);
@@ -731,11 +734,14 @@ export function useStudio() {
         toast.error(`${item.name} 的尺寸或比例不符合 ${latestSpec.name} 要求。`);
         continue;
       }
-      const estimatedBase64 = [...latestImages, asset].reduce((sum, a) => sum + Math.ceil((a.size || 0) / 3) * 4, 0);
-      if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
-        failed++;
-        toast.error('参考图片合计体积接近 64MB 请求上限，已跳过超出部分。');
-        break;
+      const storageConfigured = Boolean(snapshotRef.current.config.storage?.configured ?? snapshotRef.current.config.tos?.configured);
+      if (!(latestSpec.kind === 'video' && storageConfigured)) {
+        const estimatedBase64 = [...latestImages, asset].reduce((sum, a) => sum + Math.ceil((a.size || 0) / 3) * 4, 0);
+        if (estimatedBase64 + 10000 >= 64 * 1024 * 1024) {
+          failed++;
+          toast.error('参考图片合计体积接近 64MB 请求上限，已跳过超出部分。');
+          break;
+        }
       }
       const next = normalizeDraft({ ...latest, assets: [...latest.assets, asset] }, latestModels);
       if (destination === activeRef.current) updateDraft(next);

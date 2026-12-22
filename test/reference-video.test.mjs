@@ -683,3 +683,174 @@ test('阿里云 OSS 端到端：保存配置、测试连接、上传参考视频
   assert.equal(cleared.status, 200);
   assert.equal(cleared.data.oss.configured, false);
 });
+
+test('已配置对象存储时，视频生成参考图自动上传为 HTTPS 链接、复用缓存且支持超 64MB 多图组合', async t => {
+  // 1. 校验逻辑：配置对象存储后，30 张大图合计超 64MB Base64 也可通过校验；未配置时仍拦截。
+  const seedance26 = getModel('doubao-seedance-2-6-261215');
+  const twentyBigImages = Array.from({ length: 20 }, (_, i) => ({
+    id: `big-img-${i}`,
+    size: 3 * 1024 * 1024, // 20 * 3MB = 60MB 原始，Base64 约 80MB > 64MB
+    width: 1024,
+    height: 1536,
+  }));
+  assert.throws(
+    () => validateGeneration({ prompt: '未配对象存储超 64MB', assetIds: twentyBigImages.map(a => a.id) }, twentyBigImages, seedance26),
+    /64MB/,
+  );
+  const allowedWithStorage = validateGeneration(
+    { prompt: '已配对象存储允许超 64MB', assetIds: twentyBigImages.map(a => a.id) },
+    twentyBigImages,
+    seedance26,
+    { storageConfigured: true },
+  );
+  assert.equal(allowedWithStorage.assets.length, 20);
+
+  // 2. 端到端：COS 已配置时，视频编辑携带视频 + 多张参考图（含重复图片 ID）应自动并发上传至 COS 并以 URL 提交。
+  const cosServer = await mockTosServer(); t.after(() => cosServer.close());
+  const f = await fixture(); t.after(() => f.close());
+  await request(f.base, '/api/settings', {
+    storageProvider: 'cos',
+    cos: {
+      secretId: 'AKID_IMG_COS',
+      secretKey: 'SK_IMG_COS',
+      bucket: 'studio-1250000000',
+      region: 'ap-guangzhou',
+      endpoint: cosServer.baseUrl,
+      prefix: 'edit-refs',
+    },
+  }, 'PUT');
+
+  const sampleVideo = mp4(2048);
+  const videoAsset = await (await fetch(`${f.base}/api/uploads/video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/mp4', 'X-File-Name': encodeURIComponent('edit-base.mp4'), 'X-Video-Duration': '8' },
+    body: sampleVideo,
+  })).json();
+  const imgBytes1 = png(600, 800);
+  const imgBytes2 = png(700, 900);
+  const imgBytes3 = png(800, 1000);
+  const uploadImg = async (bytes, name) => (await fetch(`${f.base}/api/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-File-Name': encodeURIComponent(name) },
+    body: bytes,
+  })).json();
+  const img1 = await uploadImg(imgBytes1, '01.png');
+  const img2 = await uploadImg(imgBytes2, '02.png');
+  const img3 = await uploadImg(imgBytes3, '03.png');
+
+  // 提交视频编辑任务：1 视频 + 4 张图（其中 img1 重复一次用于验证去重与顺序保持）
+  const run1 = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    model: 'doubao-seedance-2-6-261215',
+    prompt: '按时间轴替换视频中的角色造型',
+    assetIds: [videoAsset.id, img1.id, img2.id, img3.id, img1.id],
+    parameters: { mode: 'reference', omniTaskType: 'edit', ratio: '16:9', resolution: '720p', duration: 8, generate_audio: true, watermark: false },
+  });
+  assert.equal(run1.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.status === 'succeeded');
+
+  // 确认发往方舟的载荷全部为 COS URL，而非 Base64，且顺序严格一致
+  const payload1 = f.calls[0].body;
+  assert.equal(payload1.omni_reference_task_type, 'edit');
+  assert.equal(payload1.content.length, 6); // 1 text + 1 video + 4 images
+  assert.equal(payload1.content[1].type, 'video_url');
+  assert.match(payload1.content[1].video_url.url, /q-sign-algorithm=sha1/);
+  for (let i = 2; i <= 5; i++) {
+    assert.equal(payload1.content[i].type, 'image_url');
+    assert.equal(payload1.content[i].role, 'reference_image');
+    assert.match(payload1.content[i].image_url.url, /^http:\/\/127\.0\.0\.1:\d+\/studio-1250000000\/edit-refs\/\d{8}\/.*\.png\?q-sign-algorithm=sha1/);
+  }
+  // 校验 COS 实际收到 1 次视频 PUT + 3 次图片 PUT（img1 去重未重复上传）
+  const putCountAfterFirst = cosServer.requests.filter(r => r.method === 'PUT').length;
+  assert.equal(putCountAfterFirst, 4);
+  // 校验链接按顺序对应各自原图内容
+  const fetchedImg2 = Buffer.from(await (await fetch(payload1.content[3].image_url.url)).arrayBuffer());
+  assert.equal(fetchedImg2.equals(imgBytes2), true);
+  assert.equal(payload1.content[2].image_url.url.split('?')[0], payload1.content[5].image_url.url.split('?')[0]);
+
+  // 3. 复用相同素材再次提交（含重启服务后）：直接刷新预签名链接，不再触发任何新的 COS PUT。
+  await f.restart();
+  const run2 = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    conversationId: run1.data.conversationId,
+    model: 'doubao-seedance-2-6-261215',
+    prompt: '再次复用相同素材微调',
+    assetIds: [videoAsset.id, img1.id, img2.id, img3.id],
+    parameters: { mode: 'reference', omniTaskType: 'edit', ratio: 'adaptive', resolution: '720p', duration: -1, generate_audio: true, watermark: false },
+  });
+  assert.equal(run2.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[1]?.status === 'succeeded');
+  assert.equal(cosServer.requests.filter(r => r.method === 'PUT').length, putCountAfterFirst);
+  assert.match(f.calls[1].body.content[2].image_url.url, /q-sign-algorithm=sha1/);
+});
+
+test('对象存储上传图片失败时：小体量自动回退 Base64，大体量提交前明确失败且不调用方舟', async t => {
+  const brokenCos = await mockTosServer({ failStatus: 403 }); t.after(() => brokenCos.close());
+  const f = await fixture(); t.after(() => f.close());
+  await request(f.base, '/api/settings', {
+    storageProvider: 'cos',
+    cos: {
+      secretId: 'AKID_BROKEN',
+      secretKey: 'SK_BROKEN',
+      bucket: 'broken-1250000000',
+      region: 'ap-guangzhou',
+      endpoint: brokenCos.baseUrl,
+      prefix: 'refs',
+    },
+  }, 'PUT');
+
+  // 1. 小体量参考图（< 16MB Base64）：对象存储返回 403 时优雅回退为 Base64 提交成功。
+  const smallPng = png(600, 600);
+  const smallAsset = await (await fetch(`${f.base}/api/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-File-Name': 'small.png' },
+    body: smallPng,
+  })).json();
+  const smallGen = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '小图回退 Base64 测试',
+    assetIds: [smallAsset.id],
+  });
+  assert.equal(smallGen.status, 202);
+  await waitForState(f, s => s.conversations[0]?.runs[0]?.status === 'succeeded');
+  assert.match(f.calls[0].body.content[1].image_url.url, /^data:image\/png;base64,/);
+
+  // 2. 大体量多图（>= 16MB Base64）：对象存储失败时在调用方舟前直接标为 failed，不产生未知计费风险。
+  const paddedPng = Buffer.concat([png(600, 600), Buffer.alloc(3.5 * 1024 * 1024, 0)]);
+  const bigAssetIds = [];
+  for (let i = 0; i < 4; i++) {
+    const uploaded = await (await fetch(`${f.base}/api/uploads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png', 'X-File-Name': `big-${i}.png` },
+      body: paddedPng,
+    })).json();
+    bigAssetIds.push(uploaded.id);
+  }
+  const bigGen = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '大体量多图上传失败前置拦截',
+    assetIds: bigAssetIds,
+  });
+  assert.equal(bigGen.status, 202);
+  const failedState = await waitForState(f, s => s.conversations[0]?.runs[0]?.status === 'failed');
+  const failedRun = failedState.conversations[0].runs[0];
+  assert.equal(failedRun.status, 'failed');
+  assert.match(failedRun.error.message, /腾讯云 COS/);
+  assert.equal(f.calls.length, 1); // 未新增对大图的方舟 POST 调用
+});
+
+test('视频任务提交方舟超时时：标记为 unknown 不自动重试，并返回可读 RequestTimeout 错误而非数字 23', async t => {
+  const f = await fixture({ videoPostDelay: 250, videoSubmitTimeout: 60 }); t.after(() => f.close());
+  const created = await request(f.base, '/api/generations', {
+    requestId: randomUUID(),
+    prompt: '测试视频提交超时错误码与提示',
+  });
+  assert.equal(created.status, 202);
+  const timedOutState = await waitForState(f, s => s.conversations[0]?.runs[0]?.status === 'unknown');
+  const run = timedOutState.conversations[0].runs[0];
+  assert.equal(run.status, 'unknown');
+  assert.equal(run.error.code, 'RequestTimeout');
+  assert.match(run.error.message, /请求方舟超时/);
+  await f.restart();
+  assert.equal(f.calls.length, 1);
+});

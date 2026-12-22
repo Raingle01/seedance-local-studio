@@ -94,7 +94,7 @@ export function wav(durationSec = 3, sampleRate = 8000) {
 export function mp3(extraBytes = 512) {
   return Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00', 'binary'), Buffer.alloc(extraBytes, 0x55)]);
 }
-export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), audio = wav(1), model3dGlb = minimalGlb(), model3dArchive = true, imageDelay = 40, audioDelay = 40, videoPostDelay = 0, imageTimeout = 300000, audioTimeout = 900000, veBin = '' } = {}) {
+export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from('test-video-bytes-for-range-requests'), keepData = false, image = png(1024, 1024, true), audio = wav(1), model3dGlb = minimalGlb(), model3dArchive = true, imageDelay = 40, audioDelay = 40, videoPostDelay = 0, videoSubmitTimeout = 180000, imageTimeout = 300000, audioTimeout = 900000, veBin = '' } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'seedance-test-'));
   const calls = [];
   const deleteCalls = [];
@@ -344,7 +344,7 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     }));
   });
   url = await listen(upstream);
-  let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, audioTimeout, veBin });
+  let app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, videoSubmitTimeout, imageTimeout, audioTimeout, veBin });
   let base = await listen(app.server, port);
   return {
     dataDir, calls, deleteCalls, fileCalls, tasks, files,
@@ -363,7 +363,7 @@ export async function fixture({ pollInterval = 30, port = 0, video = Buffer.from
     expireVideoUrl(value) { expiredVideoUrl = value; },
     rejectDelete(value) { rejectDelete = value; },
     hold(value) { hold = value; },
-    async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, imageTimeout, audioTimeout, veBin }); base = await listen(app.server, port); },
+    async restart() { await app.close(); app = await createApp({ dataDir, apiBase: `${url}/api/v3`, apiKey: 'test-key-not-real', pollInterval, videoSubmitTimeout, imageTimeout, audioTimeout, veBin }); base = await listen(app.server, port); },
     async close() { await app.close(); await new Promise(resolve => { upstream.close(resolve); upstream.closeIdleConnections(); }); if (!keepData) await rm(dataDir, { recursive: true, force: true }); },
   };
 }

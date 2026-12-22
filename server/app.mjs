@@ -70,6 +70,12 @@ const MIME = {
 class AppError extends Error {
   constructor(status, message, code = '') { super(message); this.status = status; this.code = code; }
 }
+// 提取可读错误码，避免把 DOMException 的数字 code（如 TimeoutError 的 23）直接暴露给前端。
+function errorCodeFor(error, fallback) {
+  if (typeof error?.code === 'string' && error.code.trim()) return error.code.trim();
+  if (typeof error?.name === 'string' && error.name && error.name !== 'Error') return error.name;
+  return fallback;
+}
 function assert(condition, message, status = 400) { if (!condition) throw new AppError(status, message); }
 async function loadJSON(path, fallback) {
   try { return JSON.parse(await readFile(path, 'utf8')); }
@@ -408,7 +414,7 @@ export function validateImageGeneration(input, uploads, spec = IMAGE_MODELS[0]) 
 }
 
 // Model-specific constraints come from one table shared with the UI.
-export function validateGeneration(input, uploads, spec = MODELS[0]) {
+export function validateGeneration(input, uploads, spec = MODELS[0], { storageConfigured = false } = {}) {
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
   assert(prompt.length <= 10000, '提示词过长，请控制在 10,000 字以内。');
   const ids = input.assetIds ?? [];
@@ -494,8 +500,11 @@ export function validateGeneration(input, uploads, spec = MODELS[0]) {
   if (return_last_frame) assert(spec.supportsReturnLastFrame, `${spec.name} 不支持返回尾帧图像。`);
   const web_search = Boolean(p.web_search);
   if (web_search) assert(spec.supportsWebSearch, `${spec.name} 不支持联网搜索工具。`);
-  const inlineAssets = [...imageAssets, ...audioAssets.filter(asset => !asset.remoteUrl)];
-  assert(inlineAssets.reduce((n, a) => n + Math.ceil((a.size || 0) / 3) * 4, 0) + Buffer.byteLength(prompt) + 10000 < 64 * MB, '参考图片与音频合计过大，Base64 请求不能超过 64MB，请减少素材或压缩后上传。');
+  const inlineAssets = [
+    ...(storageConfigured ? [] : imageAssets),
+    ...audioAssets.filter(asset => !asset.remoteUrl),
+  ];
+  assert(inlineAssets.reduce((n, a) => n + Math.ceil((a.size || 0) / 3) * 4, 0) + Buffer.byteLength(prompt) + 10000 < 64 * MB, '参考图片与音频合计过大，Base64 请求不能超过 64MB，请减少素材、压缩图片或在设置中配置对象存储。');
   return {
     prompt,
     assets,
@@ -842,7 +851,7 @@ export function validateModel3dGeneration(input, uploads, spec = MODEL_3D_MODELS
   };
 }
 
-export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, imageTimeout = 300000, audioTimeout = 900000 } = {}) {
+export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', model = MODEL, modelProfile = MODEL, storageProvider = '', tos = {}, cos = {}, oss = {}, veBin = '', pollInterval = 4000, videoSubmitTimeout = 180000, imageTimeout = 300000, audioTimeout = 900000 } = {}) {
   for (const dir of [dataDir, join(dataDir, 'uploads'), join(dataDir, 'videos'), join(dataDir, 'images'), join(dataDir, 'audios'), join(dataDir, 'models3d'), join(dataDir, 'voice-previews')]) await mkdir(dir, { recursive: true, mode: 0o700 });
   const dbPath = join(dataDir, 'history.json');
   const settingsPath = join(dataDir, 'settings.json');
@@ -869,6 +878,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   const referencingImages = new Map();
   const referencingVideos = new Map();
   const referencingAudios = new Map();
+  const uploadingStorageImages = new Map();
   const previewingVoices = new Map();
   const nextPoll = new Map();
   const pollFailures = new Map();
@@ -1114,15 +1124,26 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
   }
   async function ark(path, method = 'GET', payload, timeout = 60000, signal) {
     assert(key(), '请先在设置中填写 ARK API Key。');
-    const signals = [abort.signal, AbortSignal.timeout(timeout)];
+    const timeoutSignal = AbortSignal.timeout(timeout);
+    const signals = [abort.signal, timeoutSignal];
     if (signal) signals.push(signal);
-    const response = await fetch(`${apiBase}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
-      body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.any(signals),
-    });
-    const raw = await response.text();
+    let response;
+    let raw;
+    try {
+      response = await fetch(`${apiBase}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
+        body: payload ? JSON.stringify(payload) : undefined,
+        signal: AbortSignal.any(signals),
+      });
+      raw = await response.text();
+    } catch (error) {
+      if (timeoutSignal.aborted && !abort.signal.aborted && !signal?.aborted) {
+        const waitLabel = timeout >= 1000 ? `${Math.round(timeout / 1000)} 秒` : `${timeout} 毫秒`;
+        throw new AppError(504, `请求方舟超时（已等待 ${waitLabel}未收到响应），请检查网络或减少单次提交素材体积。`, 'RequestTimeout');
+      }
+      throw error;
+    }
     if (response.ok && !raw.trim()) return {};
     let data;
     try { data = JSON.parse(raw); }
@@ -1284,67 +1305,122 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     }
     return asset.remoteUrl;
   }
-  async function resolveOrUploadImageUrlForStorage(asset, storage, extraSignal) {
-    // 若该图片已上传至当前配置的对象存储桶，直接刷新预签名链接避免重复上传。
-    if (storage.provider === 'oss' && asset.oss?.key && storage.config.bucket === asset.oss.bucket) {
-      return resolveOssAccessUrl({
-        ...storage.config,
-        region: asset.oss.region || storage.config.region,
-        endpoint: asset.oss.endpoint || storage.config.endpoint,
-        publicBaseUrl: asset.oss.publicBaseUrl ?? storage.config.publicBaseUrl,
-      }, asset.oss.key);
-    }
-    if (storage.provider === 'cos' && asset.cos?.key && storage.config.bucket === asset.cos.bucket) {
-      return resolveCosAccessUrl({
-        ...storage.config,
-        region: asset.cos.region || storage.config.region,
-        endpoint: asset.cos.endpoint || storage.config.endpoint,
-        publicBaseUrl: asset.cos.publicBaseUrl ?? storage.config.publicBaseUrl,
-      }, asset.cos.key);
-    }
-    if (storage.provider === 'tos' && asset.tos?.key && storage.config.bucket === asset.tos.bucket) {
-      return await resolveTosAccessUrlAsync({
-        ...storage.config,
-        region: asset.tos.region || storage.config.region,
-        endpoint: asset.tos.endpoint || storage.config.endpoint,
-        publicBaseUrl: asset.tos.publicBaseUrl ?? storage.config.publicBaseUrl,
-      }, asset.tos.key, { signal: AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(30000)]), veBin });
-    }
-    const targetPath = join(dataDir, 'uploads', asset.filename);
-    const fileStat = await stat(targetPath);
-    const hash = createHash('sha256');
-    if (storage.provider === 'tos') {
-      for await (const chunk of createReadStream(targetPath)) hash.update(chunk);
-    }
-    const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const objectKey = `${storage.config.prefix}/${dateFolder}/${asset.filename}`;
-    const signal = AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(120000)]);
-    const contentType = asset.mime || 'image/png';
-    const uploaded = storage.provider === 'cos'
-      ? await putFileToCos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
-      : storage.provider === 'oss'
-        ? await putFileToOss({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
-        : await putFileToTos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, sha256: hash.digest('hex'), signal, veBin });
-    const meta = {
-      bucket: storage.config.bucket,
-      region: storage.config.region,
-      endpoint: storage.config.endpoint,
-      key: uploaded.key,
-      ...(storage.config.publicBaseUrl ? { publicBaseUrl: storage.config.publicBaseUrl } : {}),
-    };
-    const updateEntry = entry => {
-      entry.remoteUrl = uploaded.url;
+  async function resolveOrUploadImageUrlForStorage(asset, storage, extraSignal, { persist = true, onUploaded } = {}) {
+    if (extraSignal?.aborted) throw extraSignal.reason;
+    const syncStorageMeta = (entry, url, meta) => {
+      entry.remoteUrl = url;
       entry.remoteSource = storage.provider;
       delete entry.tos;
       delete entry.cos;
       delete entry.oss;
       entry[storage.provider] = meta;
     };
-    updateEntry(asset);
-    const uploadEntry = db.uploads.find(a => a.id === asset.id);
-    if (uploadEntry && uploadEntry !== asset) updateEntry(uploadEntry);
-    await save();
-    return uploaded.url;
+    const existingUpload = db.uploads.find(a => a.id === asset.id);
+    const cachedSource = asset[storage.provider]?.key && storage.config.bucket === asset[storage.provider]?.bucket
+      ? asset
+      : (existingUpload?.[storage.provider]?.key && storage.config.bucket === existingUpload[storage.provider]?.bucket ? existingUpload : null);
+    // 若该图片已上传至当前配置的对象存储桶，直接刷新预签名链接避免重复上传。
+    if (cachedSource) {
+      const storedMeta = cachedSource[storage.provider];
+      let url;
+      if (storage.provider === 'oss') {
+        url = resolveOssAccessUrl({
+          ...storage.config,
+          region: storedMeta.region || storage.config.region,
+          endpoint: storedMeta.endpoint || storage.config.endpoint,
+          publicBaseUrl: storedMeta.publicBaseUrl ?? storage.config.publicBaseUrl,
+        }, storedMeta.key);
+      } else if (storage.provider === 'cos') {
+        url = resolveCosAccessUrl({
+          ...storage.config,
+          region: storedMeta.region || storage.config.region,
+          endpoint: storedMeta.endpoint || storage.config.endpoint,
+          publicBaseUrl: storedMeta.publicBaseUrl ?? storage.config.publicBaseUrl,
+        }, storedMeta.key);
+      } else {
+        url = await resolveTosAccessUrlAsync({
+          ...storage.config,
+          region: storedMeta.region || storage.config.region,
+          endpoint: storedMeta.endpoint || storage.config.endpoint,
+          publicBaseUrl: storedMeta.publicBaseUrl ?? storage.config.publicBaseUrl,
+        }, storedMeta.key, { signal: AbortSignal.any([abort.signal, ...(extraSignal ? [extraSignal] : []), AbortSignal.timeout(30000)]), veBin });
+      }
+      if (cachedSource !== asset) syncStorageMeta(asset, url, { ...storedMeta });
+      return url;
+    }
+    // 同一存储桶下对相同素材的并发上传去重，避免重复 PUT（如首尾帧同图或并发提交）。
+    const cacheKey = `${storage.provider}:${storage.config.bucket}:${asset.id}`;
+    let inflight = uploadingStorageImages.get(cacheKey);
+    if (!inflight) {
+      const uploadController = new AbortController();
+      const promise = (async () => {
+        const targetPath = join(dataDir, 'uploads', asset.filename);
+        const fileStat = await stat(targetPath);
+        const hash = createHash('sha256');
+        if (storage.provider === 'tos') {
+          for await (const chunk of createReadStream(targetPath)) hash.update(chunk);
+        }
+        const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const objectKey = `${storage.config.prefix}/${dateFolder}/${asset.filename}`;
+        const timeoutSignal = AbortSignal.timeout(120000);
+        const signal = AbortSignal.any([abort.signal, uploadController.signal, timeoutSignal]);
+        const contentType = asset.mime || 'image/png';
+        let uploaded;
+        try {
+          uploaded = storage.provider === 'cos'
+            ? await putFileToCos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
+            : storage.provider === 'oss'
+              ? await putFileToOss({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, signal })
+              : await putFileToTos({ config: storage.config, key: objectKey, filePath: targetPath, contentType, contentLength: fileStat.size, sha256: hash.digest('hex'), signal, veBin });
+        } catch (error) {
+          if (timeoutSignal.aborted && !abort.signal.aborted && !uploadController.signal.aborted) {
+            throw new AppError(504, `上传参考图片到${storage.label}超时，请检查网络连接。`, 'StorageUploadTimeout');
+          }
+          throw error;
+        }
+        const meta = {
+          bucket: storage.config.bucket,
+          region: storage.config.region,
+          endpoint: storage.config.endpoint,
+          key: uploaded.key,
+          ...(storage.config.publicBaseUrl ? { publicBaseUrl: storage.config.publicBaseUrl } : {}),
+        };
+        return { url: uploaded.url, meta };
+      })().finally(() => {
+        if (uploadingStorageImages.get(cacheKey) === inflight) uploadingStorageImages.delete(cacheKey);
+      });
+      promise.catch(() => {});
+      inflight = { controller: uploadController, waiters: 0, promise };
+      uploadingStorageImages.set(cacheKey, inflight);
+    }
+    inflight.waiters++;
+    let result;
+    try {
+      if (extraSignal) {
+        result = await new Promise((resolve, reject) => {
+          const onAbort = () => reject(extraSignal.reason);
+          if (extraSignal.aborted) { onAbort(); return; }
+          extraSignal.addEventListener('abort', onAbort, { once: true });
+          inflight.promise.then(
+            value => { extraSignal.removeEventListener('abort', onAbort); resolve(value); },
+            err => { extraSignal.removeEventListener('abort', onAbort); reject(err); },
+          );
+        });
+      } else {
+        result = await inflight.promise;
+      }
+    } catch (error) {
+      inflight.waiters--;
+      if (extraSignal?.aborted && inflight.waiters <= 0) inflight.controller.abort(extraSignal.reason);
+      throw error;
+    }
+    inflight.waiters--;
+    syncStorageMeta(asset, result.url, { ...result.meta });
+    const latestUpload = db.uploads.find(a => a.id === asset.id);
+    if (latestUpload && latestUpload !== asset) syncStorageMeta(latestUpload, result.url, { ...result.meta });
+    if (onUploaded) onUploaded();
+    if (persist) await save();
+    return result.url;
   }
   async function model3dPayloadFor(run, signal) {
     const spec = getModel(run.modelProfile || run.model) || MODEL_3D_MODELS[0];
@@ -1451,30 +1527,99 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
     };
   }
   async function payloadFor(run, signal) {
-    const content = run.prompt ? [{ type: 'text', text: run.prompt }] : [];
-    let imageIndex = 0;
-    for (const asset of run.assets) {
-      if (signal?.aborted) throw signal.reason;
-      if (asset.kind === 'video') {
-        const videoUrl = await resolveVideoReferenceUrl(asset, signal);
-        assert(typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl), '参考视频访问链接无效，请重新上传。');
-        content.push({ type: 'video_url', video_url: { url: videoUrl }, role: 'reference_video' });
-      } else if (asset.kind === 'audio') {
-        let audioUrl;
-        if (asset.remoteUrl) {
-          audioUrl = await resolveVideoReferenceUrl(asset, signal);
-        } else {
-          const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
-          const format = asset.mime === 'audio/mpeg' || asset.mime === 'audio/mp3' || asset.filename.endsWith('.mp3') ? 'mp3' : 'wav';
-          audioUrl = `data:audio/${format};base64,${bytes.toString('base64')}`;
-        }
-        content.push({ type: 'audio_url', audio_url: { url: audioUrl }, role: 'reference_audio' });
-      } else {
-        const bytes = await readFile(join(dataDir, 'uploads', asset.filename), signal ? { signal } : undefined);
-        content.push({ type: 'image_url', image_url: { url: `data:${asset.mime};base64,${bytes.toString('base64')}` }, role: run.parameters.mode === 'frames' ? (imageIndex ? 'last_frame' : 'first_frame') : 'reference_image' });
-        imageIndex++;
-      }
+    const storage = activeStorage();
+    const imageAssets = run.assets.filter(a => !a.kind || a.kind === 'image');
+    const inlineAudioBytes = run.assets
+      .filter(a => a.kind === 'audio' && !a.remoteUrl)
+      .reduce((sum, a) => sum + Math.ceil((a.size || 0) / 3) * 4, 0);
+    const totalImageBase64Bytes = imageAssets.reduce((sum, a) => sum + Math.ceil((a.size || 0) / 3) * 4, 0);
+    // 仅在总内联体积较小（< 16MB）时允许对象存储异常后回退 Base64；大体积多图直接报错避免大包上传超时。
+    const canFallbackImageBase64 = totalImageBase64Bytes + inlineAudioBytes + Buffer.byteLength(run.prompt || '') + 10000 < 16 * MB;
+    let nextImageIndex = 0;
+    const jobs = run.assets.map((asset, index) => ({
+      index,
+      asset,
+      imageRole: (!asset.kind || asset.kind === 'image')
+        ? (run.parameters.mode === 'frames' ? (nextImageIndex++ ? 'last_frame' : 'first_frame') : 'reference_image')
+        : null,
+    }));
+    const resolved = new Array(jobs.length);
+    const batchController = new AbortController();
+    const onOuterAbort = () => batchController.abort(signal.reason);
+    if (signal) {
+      if (signal.aborted) throw signal.reason;
+      signal.addEventListener('abort', onOuterAbort, { once: true });
     }
+    let metadataChanged = false;
+    let cursor = 0;
+    const readImageBase64 = async asset => {
+      const bytes = await readFile(join(dataDir, 'uploads', asset.filename), { signal: batchController.signal });
+      return `data:${asset.mime};base64,${bytes.toString('base64')}`;
+    };
+    const worker = async () => {
+      while (true) {
+        if (batchController.signal.aborted) return;
+        const jobIndex = cursor++;
+        if (jobIndex >= jobs.length) return;
+        const { index, asset, imageRole } = jobs[jobIndex];
+        try {
+          if (asset.kind === 'video') {
+            const videoUrl = await resolveVideoReferenceUrl(asset, batchController.signal);
+            assert(typeof videoUrl === 'string' && /^https?:\/\//i.test(videoUrl), '参考视频访问链接无效，请重新上传。');
+            resolved[index] = { type: 'video_url', video_url: { url: videoUrl }, role: 'reference_video' };
+          } else if (asset.kind === 'audio') {
+            let audioUrl;
+            if (asset.remoteUrl) {
+              audioUrl = await resolveVideoReferenceUrl(asset, batchController.signal);
+            } else {
+              const bytes = await readFile(join(dataDir, 'uploads', asset.filename), { signal: batchController.signal });
+              const format = asset.mime === 'audio/mpeg' || asset.mime === 'audio/mp3' || asset.filename.endsWith('.mp3') ? 'mp3' : 'wav';
+              audioUrl = `data:audio/${format};base64,${bytes.toString('base64')}`;
+            }
+            resolved[index] = { type: 'audio_url', audio_url: { url: audioUrl }, role: 'reference_audio' };
+          } else {
+            let imageUrl;
+            if (storage.configured) {
+              try {
+                imageUrl = await resolveOrUploadImageUrlForStorage(asset, storage, batchController.signal, {
+                  persist: false,
+                  onUploaded: () => { metadataChanged = true; },
+                });
+              } catch (error) {
+                if (signal?.aborted || abort.signal.aborted || batchController.signal.aborted) throw error;
+                if (!canFallbackImageBase64) {
+                  const detail = clean(error.message);
+                  const message = detail.startsWith('上传') ? detail : `上传参考图片到${storage.label}失败：${detail}`;
+                  throw error instanceof AppError
+                    ? error
+                    : new AppError(error.status || 502, message, errorCodeFor(error, 'StorageUploadFailed'));
+                }
+                console.warn(`参考图片上传 ${storage.label} 失败，已回退为 Base64 提交:`, clean(error.message));
+                imageUrl = await readImageBase64(asset);
+              }
+            } else {
+              imageUrl = await readImageBase64(asset);
+            }
+            resolved[index] = { type: 'image_url', image_url: { url: imageUrl }, role: imageRole };
+          }
+        } catch (error) {
+          if (!batchController.signal.aborted) batchController.abort(error);
+          throw error;
+        }
+      }
+    };
+    try {
+      const concurrency = Math.max(1, Math.min(4, jobs.length));
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (signal?.aborted) throw signal.reason;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      if (metadataChanged) await save();
+    }
+    const content = [
+      ...(run.prompt ? [{ type: 'text', text: run.prompt }] : []),
+      ...resolved,
+    ];
     const { mode, omniTaskType, output_format, return_last_frame, web_search, ...parameters } = run.parameters;
     const spec = getModel(run.modelProfile || run.model) || MODELS[0];
     if (!spec.audio) delete parameters.generate_audio;
@@ -1618,7 +1763,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         return;
       }
       sent = true;
-      const result = await ark('/contents/generations/tasks', 'POST', payload, 60000, controller.signal);
+      const result = await ark('/contents/generations/tasks', 'POST', payload, videoSubmitTimeout, controller.signal);
       assert(typeof result.id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(result.id), '方舟未返回有效的任务 ID。', 502);
       run.taskId = result.id;
       if (controller.signal.aborted || cancelling.has(run.id)) {
@@ -1638,8 +1783,8 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         return;
       }
       // An ambiguous POST must never be silently retried: it may already be billable.
-      run.status = error instanceof AppError && error.status >= 400 && error.status < 500 ? 'failed' : 'unknown';
-      run.error = { message: clean(error.message), code: error.code || 'SubmissionUncertain' };
+      run.status = !sent || (error instanceof AppError && error.status >= 400 && error.status < 500) ? 'failed' : 'unknown';
+      run.error = { message: clean(error.message), code: errorCodeFor(error, sent ? 'SubmissionUncertain' : 'SubmissionPreparationFailed') };
       run.updatedAt = new Date().toISOString();
       await changed();
     } finally {
@@ -1694,7 +1839,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         return;
       }
       run.status = !sent || (error instanceof AppError && error.status >= 400 && error.status < 500) ? 'failed' : 'unknown';
-      run.error = { message: clean(error.message), code: error.code || (sent ? 'ImageResultUncertain' : 'ImagePreparationFailed') };
+      run.error = { message: clean(error.message), code: errorCodeFor(error, sent ? 'ImageResultUncertain' : 'ImagePreparationFailed') };
       run.updatedAt = new Date().toISOString();
       await changed();
     } finally {
@@ -1861,7 +2006,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
         return;
       }
       run.status = !sent || (error instanceof AppError && error.status >= 400 && error.status < 500) ? 'failed' : 'unknown';
-      run.error = { message: clean(error.message), code: error.code || (sent ? 'AudioResultUncertain' : 'AudioPreparationFailed') };
+      run.error = { message: clean(error.message), code: errorCodeFor(error, sent ? 'AudioResultUncertain' : 'AudioPreparationFailed') };
       run.updatedAt = new Date().toISOString();
       await changed();
     } finally {
@@ -3136,7 +3281,7 @@ export async function createApp({ dataDir, apiBase = API_BASE, apiKey = '', mode
             ? validateAudioGeneration(input, db.uploads, spec, { allowHttpUrl: apiBase !== API_BASE })
             : spec.kind === '3d'
               ? validateModel3dGeneration(input, db.uploads, spec)
-              : validateGeneration(input, db.uploads, spec);
+              : validateGeneration(input, db.uploads, spec, { storageConfigured: activeStorage().configured });
         let conversation = input.conversationId ? db.conversations.find(c => c.id === input.conversationId) : null;
         if (input.conversationId) assert(conversation, '会话不存在，请新建会话。', 404);
         const now = new Date().toISOString();
