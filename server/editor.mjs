@@ -465,7 +465,21 @@ export async function createEditorService({
     throw new EditorError(500, '不支持的媒体来源类型。');
   }
 
-  // 探测本机 FFmpeg / FFprobe 与硬件加速编码器（结果缓存）
+  // 依次尝试默认命令名与常见 Homebrew / 本地安装路径，避免最小化 PATH 下找不到 FFmpeg
+  async function probeBinary(currentBin, defaultName) {
+    const candidates = currentBin === defaultName
+      ? [defaultName, `/opt/homebrew/bin/${defaultName}`, `/usr/local/bin/${defaultName}`]
+      : [currentBin];
+    for (const bin of candidates) {
+      try {
+        const res = await spawnCapture(bin, ['-version'], { timeoutMs: 15000 });
+        return { ok: true, bin, stdout: res.stdout };
+      } catch { /* 继续尝试下一个候选路径 */ }
+    }
+    return { ok: false, bin: currentBin, stdout: '' };
+  }
+
+  // 探测本机 FFmpeg / FFprobe 与硬件加速编码器（仅缓存成功结果，瞬时超时或后装环境可自动自愈）
   async function detectCapabilities() {
     if (capabilitiesCache) return capabilitiesCache;
     if (capabilitiesPromise) return capabilitiesPromise;
@@ -478,21 +492,22 @@ export async function createEditorService({
         encoderLabel: 'CPU 软件编码 (libx264)',
         hardwareAccelerated: false,
       };
-      try {
-        const ver = await spawnCapture(ffmpegBin, ['-version'], { timeoutMs: 5000 });
-        result.ffmpeg = true;
-        result.ffmpegVersion = ver.stdout.split(/\r?\n/)[0] || '';
-      } catch {
-        capabilitiesCache = result;
+      const ffmpegProbe = await probeBinary(ffmpegBin, 'ffmpeg');
+      if (!ffmpegProbe.ok) {
         return result;
       }
-      try {
-        await spawnCapture(ffprobeBin, ['-version'], { timeoutMs: 5000 });
+      ffmpegBin = ffmpegProbe.bin;
+      result.ffmpeg = true;
+      result.ffmpegVersion = ffmpegProbe.stdout.split(/\r?\n/)[0] || '';
+
+      const ffprobeProbe = await probeBinary(ffprobeBin, 'ffprobe');
+      if (ffprobeProbe.ok) {
+        ffprobeBin = ffprobeProbe.bin;
         result.ffprobe = true;
-      } catch { /* ffprobe 不可用 */ }
+      }
 
       try {
-        const enc = await spawnCapture(ffmpegBin, ['-hide_banner', '-encoders'], { timeoutMs: 5000 });
+        const enc = await spawnCapture(ffmpegBin, ['-hide_banner', '-encoders'], { timeoutMs: 15000 });
         const candidates = [
           { name: 'h264_videotoolbox', label: 'Apple VideoToolbox 硬件加速', args: ['-c:v', 'h264_videotoolbox', '-b:v', '4M', '-allow_sw', '1'] },
           { name: 'h264_nvenc', label: 'NVIDIA NVENC 硬件加速', args: ['-c:v', 'h264_nvenc', '-preset', 'p4'] },
@@ -508,7 +523,7 @@ export async function createEditorService({
               '-f', 'lavfi', '-i', 'color=c=black:s=128x128:d=0.05:r=25',
               ...candidate.args, '-pix_fmt', 'yuv420p',
               '-f', 'null', '-',
-            ], { timeoutMs: 5000 });
+            ], { timeoutMs: 15000 });
             result.encoder = candidate.name;
             result.encoderLabel = candidate.label;
             result.hardwareAccelerated = true;
@@ -516,7 +531,9 @@ export async function createEditorService({
           } catch { /* 驱动不可用，继续尝试下一个 */ }
         }
       } catch { /* 保持 libx264 兜底 */ }
-      capabilitiesCache = result;
+      if (result.ffmpeg && result.ffprobe) {
+        capabilitiesCache = result;
+      }
       return result;
     })().finally(() => { capabilitiesPromise = null; });
     return capabilitiesPromise;
