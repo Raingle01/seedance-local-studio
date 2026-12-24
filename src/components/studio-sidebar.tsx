@@ -47,13 +47,13 @@ export function StudioSidebar({ studio, workspaceMode, onWorkspaceModeChange, se
   }
   const isConversationDrag = (event: DragEvent) => event.dataTransfer.types.includes(DRAG_MIME);
   function move(id: string, folderId: string | null) { studio.moveConversation(id, folderId).catch(error => toast.error(errorMessage(error))); }
-  function conversationRow(c: Conversation) {
+  function conversationRow(c: Conversation, nested = false) {
     return (
       <SidebarMenuItem key={c.id} draggable
         onDragStart={event => { event.dataTransfer.setData(DRAG_MIME, c.id); event.dataTransfer.effectAllowed = 'move'; setDraggingId(c.id); }}
         onDragEnd={() => setDraggingId(null)}
         className={draggingId === c.id ? 'opacity-50' : undefined}>
-        <SidebarMenuButton className="h-10 gap-2.5 px-3 text-xs data-[active=true]:bg-primary/10 data-[active=true]:text-foreground" isActive={workspaceMode === 'create' && c.id === studio.activeId} onClick={() => select(c.id)} title={c.title}><MessageSquare className="text-muted-foreground" /><span>{c.title}</span>{c.runs.some(r => activeStatuses.has(r.status)) ? <span className="ml-auto size-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-label="正在生成" /> : null}</SidebarMenuButton>
+        <SidebarMenuButton className={cn('gap-2.5 text-xs data-[active=true]:bg-primary/10 data-[active=true]:text-foreground', nested ? 'h-9 px-2.5' : 'h-10 px-3')} isActive={workspaceMode === 'create' && c.id === studio.activeId} onClick={() => select(c.id)} title={c.title}><MessageSquare className="text-muted-foreground" /><span>{c.title}</span>{c.runs.some(r => activeStatuses.has(r.status)) ? <span className="ml-auto size-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-label="正在生成" /> : null}</SidebarMenuButton>
         <DropdownMenu><DropdownMenuTrigger asChild><SidebarMenuAction className="top-2" showOnHover aria-label={`管理会话 ${c.title}`}><MoreHorizontal /></SidebarMenuAction></DropdownMenuTrigger><DropdownMenuContent side="right" align="start" className="min-w-36">
           <DropdownMenuItem onSelect={() => onRename(c)} className="gap-2 text-xs"><Pencil className="size-3.5" />重命名</DropdownMenuItem>
           {folders.length ? <DropdownMenuSub>
@@ -129,8 +129,8 @@ export function StudioSidebar({ studio, workspaceMode, onWorkspaceModeChange, se
                   <DropdownMenu><DropdownMenuTrigger asChild><SidebarMenuAction showOnHover aria-label={`管理文件夹 ${folder.name}`}><MoreHorizontal /></SidebarMenuAction></DropdownMenuTrigger><DropdownMenuContent side="right" align="start" className="min-w-36"><DropdownMenuItem onSelect={() => onRenameFolder(folder)} className="gap-2 text-xs"><Pencil className="size-3.5" />重命名</DropdownMenuItem><DropdownMenuItem onSelect={() => onDeleteFolder(folder)} className="gap-2 text-xs text-destructive focus:text-destructive"><Trash2 className="size-3.5" />删除文件夹</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
                 </SidebarMenuItem>
               </SidebarMenu></SidebarGroupContent>
-              {open ? <SidebarGroupContent><SidebarMenu>
-                {items.length ? items.map(conversationRow) : <li className="px-3 py-1 text-[10px] text-muted-foreground/60">拖入会话，整理这份灵感</li>}
+              {open ? <SidebarGroupContent><SidebarMenu className="mt-1 ml-5 w-auto border-l border-sidebar-border/70 pl-2">
+                {items.length ? items.map(c => conversationRow(c, true)) : <li className="px-2.5 py-1 text-[10px] text-muted-foreground/60">拖入会话，整理这份灵感</li>}
               </SidebarMenu></SidebarGroupContent> : null}
             </SidebarGroup>
           );
@@ -141,7 +141,7 @@ export function StudioSidebar({ studio, workspaceMode, onWorkspaceModeChange, se
           onDrop={event => { if (!isConversationDrag(event)) return; event.preventDefault(); setUnfiledHover(false); const id = event.dataTransfer.getData(DRAG_MIME); if (id) move(id, null); }}>
           {!conversations.length ? <div className="mx-3 mt-16 flex flex-col items-center text-center text-muted-foreground"><MessageSquare className="mb-4 size-6 opacity-40" /><p className="text-xs">{search ? '还没有找到这份灵感' : '故事，从这里开始'}</p><p className="mt-2 text-[10px] text-muted-foreground/65">{search ? '换个关键词试试' : '你的每一次创作，都会留在这里'}</p></div> : null}
           {[...groups].map(([label, records]) => <SidebarGroup key={label} className="py-1"><SidebarGroupLabel className="text-[10px] text-muted-foreground/70">{label}</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>
-            {records.map(conversationRow)}
+            {records.map(c => conversationRow(c))}
           </SidebarMenu></SidebarGroupContent></SidebarGroup>)}
         </div>
       </SidebarContent>
